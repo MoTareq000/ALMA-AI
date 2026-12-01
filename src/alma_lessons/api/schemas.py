@@ -44,7 +44,7 @@ class LessonCreateRequest(BaseModel):
                     "target_duration_minutes": 15
                 },
                 "provider": "gemini",
-                "model": "gemini-3.5-flash-lite"
+                "model": "gemini-2.5-flash-lite"
             }
         }
     }
@@ -193,3 +193,26 @@ class AskAlmaResponse(BaseModel):
     question: str
     spoken_answer: str
     referenced_code: Optional[str] = None
+
+
+class SlideAudioRequest(BaseModel):
+    student_id: str = Field(description="Unique student ID")
+    provider: Optional[str] = Field(default=None, description="TTS provider (e.g. elevenlabs, edge, gtts, fake)")
+    voice_name: Optional[str] = Field(default=None, description="Voice ID or name")
+    speaking_rate: float = Field(default=1.0, ge=0.7, le=1.5)
+    use_personalized: bool = Field(default=True, description="Include dynamic student prefix/suffix wrappers")
+
+
+class SlideAudioBundleResponse(BaseModel):
+    segment_order: int
+    core_text: str
+    core_audio_url: str
+    core_cached: bool
+    core_provider: str
+    prefix_text: Optional[str] = None
+    prefix_audio_url: Optional[str] = None
+    prefix_cached: bool = True
+    suffix_text: Optional[str] = None
+    suffix_audio_url: Optional[str] = None
+    suffix_cached: bool = True
+    newly_synthesized_chars: int = 0

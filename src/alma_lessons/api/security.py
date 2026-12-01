@@ -5,6 +5,7 @@ Implements X-API-Key authentication, per-key rate limiting,
 active generation concurrency caps, and CORS helpers.
 """
 
+import hmac
 import time
 import logging
 from typing import Optional, Dict, List
@@ -41,7 +42,7 @@ def verify_api_key(api_key: Optional[str] = Security(API_KEY_HEADER)) -> Optiona
         )
 
     valid_keys = [k.strip() for k in config.alma_api_keys.split(",") if k.strip()]
-    if not valid_keys or api_key not in valid_keys:
+    if not valid_keys or not any(hmac.compare_digest(api_key, k) for k in valid_keys):
         raise HTTPException(
             status_code=401,
             detail="Invalid API Key."
@@ -54,13 +55,15 @@ class TokenRateLimiter:
     """Sliding-window rate limiter for expensive token-spending endpoints."""
 
     def __init__(self, requests_per_hour: Optional[int] = None):
-        self.limit = requests_per_hour or config.rate_limit_per_hour
+        self.limit = requests_per_hour
         self.window_seconds = 3600
         # In-memory history: key -> list of request timestamps
         self._history: Dict[str, List[float]] = defaultdict(list)
 
     def __call__(self, request: Request, api_key: Optional[str] = Depends(verify_api_key)):
-        client_ident = api_key or request.client.host if request.client else "unknown"
+        effective_limit = self.limit or config.rate_limit_per_hour
+        client_host = request.client.host if request.client else "unknown"
+        client_ident = api_key if (api_key and api_key != "dev-user") else client_host
         now = time.time()
         cutoff = now - self.window_seconds
 
@@ -68,11 +71,11 @@ class TokenRateLimiter:
         timestamps = [t for t in self._history[client_ident] if t > cutoff]
         self._history[client_ident] = timestamps
 
-        if len(timestamps) >= config.rate_limit_per_hour:
+        if len(timestamps) >= effective_limit:
             retry_after = int(self.window_seconds - (now - timestamps[0]))
             raise HTTPException(
                 status_code=429,
-                detail=f"Rate limit exceeded: maximum {config.rate_limit_per_hour} requests per hour for AI operations. Try again in {max(retry_after, 1)} seconds."
+                detail=f"Rate limit exceeded: maximum {effective_limit} requests per hour for AI operations. Try again in {max(retry_after, 1)} seconds."
             )
 
         self._history[client_ident].append(now)

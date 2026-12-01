@@ -30,7 +30,12 @@ class MongoStudentRepository(BaseStudentRepository):
             profile = StudentProfile(**profile)
         if self.collection is not None:
             doc = profile.model_dump()
-            self.collection.replace_one({"student_id": profile.student_id}, doc, upsert=True)
+            doc["updated_at"] = datetime.now(timezone.utc)
+            self.collection.update_one(
+                self._build_filter(profile.student_id),
+                {"$set": doc},
+                upsert=True,
+            )
         return profile
 
     def _seed_default_mohamad_if_needed(self):
@@ -218,9 +223,15 @@ class MongoStudentRepository(BaseStudentRepository):
 
         return self.get_student(student_id)
 
-    def increment_lessons_completed(self, student_id: str) -> Optional[StudentProfile]:
+    def increment_lessons_completed(self, student_id: str, lesson_id: Optional[str] = None) -> Optional[StudentProfile]:
         if self.collection is None:
             return None
         filt = self._build_filter(student_id)
-        self.collection.update_one(filt, {"$inc": {"lessons_completed": 1}, "$set": {"updated_at": datetime.now(timezone.utc)}})
+        update_ops: Dict[str, Any] = {
+            "$inc": {"lessons_completed": 1},
+            "$set": {"updated_at": datetime.now(timezone.utc)},
+        }
+        if lesson_id and ObjectId.is_valid(lesson_id):
+            update_ops["$addToSet"] = {"completed_lessons": ObjectId(lesson_id)}
+        self.collection.update_one(filt, update_ops)
         return self.get_student(student_id)

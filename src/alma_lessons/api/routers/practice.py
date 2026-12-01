@@ -1,5 +1,5 @@
 from typing import List, Optional, Dict, Any
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, HTTPException, Query, Depends, status
 
 from ...domain import (
     PracticeSet,
@@ -9,16 +9,23 @@ from ...domain import (
     DIFFICULTY_METADATA,
 )
 from ...generation.practice_generator import CoursePracticeGenerator
+from ...generation.code_runner import evaluate_practice_code
 from ..deps import get_llm_client
+from ..security import verify_api_key, rate_limiter
 from ...storage import memory_store
 
-router = APIRouter(prefix="/practice", tags=["Course Practice Arena"])
+router = APIRouter(
+    prefix="/practice",
+    tags=["Course Practice Arena"],
+    dependencies=[Depends(verify_api_key)],
+)
 
 
 @router.post(
     "/generate",
     response_model=PracticeSet,
     status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limiter)],
     summary="Generate Course Practice Challenge Set",
     description="Generate interactive logic puzzles and 3-tiered coding exercises (Easy/Medium/Hard) decoupled from lessons."
 )
@@ -85,14 +92,13 @@ def submit_practice_solution(practice_id: str, submission: PracticeSubmissionReq
             detail=f"No exercise found for difficulty level '{current_level}'."
         )
 
-    code = submission.submitted_code.strip()
-    starter = matched_exercise.starter_code.strip()
-
-    # Basic heuristic verification
-    is_modified = (code != starter and len(code) > 15)
-    has_substantive_code = len(code.split("\n")) >= 2
-
-    is_correct = is_modified and has_substantive_code
+    eval_result = evaluate_practice_code(
+        submitted_code=submission.submitted_code,
+        expected_output=matched_exercise.expected_output,
+        language=practice.programming_language,
+        starter_code=matched_exercise.starter_code,
+    )
+    is_correct = eval_result["passed"]
 
     if is_correct:
         next_level = DifficultyLadder.promote(current_level)
@@ -100,7 +106,8 @@ def submit_practice_solution(practice_id: str, submission: PracticeSubmissionReq
         ladder_action = "promoted" if next_level != current_level else "max_mastery"
     else:
         next_level = DifficultyLadder.demote(current_level)
-        message = "Solution needs refinement. Guided scaffolding unlocked."
+        err_detail = eval_result.get("error") or "Output did not match expected output."
+        message = f"Solution needs refinement ({err_detail}). Guided scaffolding unlocked."
         ladder_action = "demoted" if next_level != current_level else "keep_level"
 
     return {
@@ -111,4 +118,6 @@ def submit_practice_solution(practice_id: str, submission: PracticeSubmissionReq
         "difficulty_metadata": DIFFICULTY_METADATA.get(next_level, DIFFICULTY_METADATA["medium"]),
         "feedback": message,
         "expected_output": matched_exercise.expected_output,
+        "actual_output": eval_result.get("actual_output", ""),
+        "execution_mode": eval_result.get("execution_mode", "python_sandbox"),
     }

@@ -6,8 +6,8 @@ from fastapi.responses import FileResponse
 
 from ...config import config
 from ...storage import memory_store
-from ...tts import audio_cache, get_tts_client
-from ..security import verify_api_key
+from ...tts import get_tts_client, synthesize_cached_part
+from ..security import verify_api_key, rate_limiter
 
 logger = logging.getLogger(__name__)
 
@@ -33,13 +33,14 @@ def stream_audio(filename: str):
     )
 
 
-@router.post("/lessons/{lesson_id}/synthesize-audio", dependencies=[Depends(verify_api_key)])
+@router.post("/lessons/{lesson_id}/synthesize-audio", dependencies=[Depends(verify_api_key), Depends(rate_limiter)])
 def synthesize_lesson_audio(
     lesson_id: str,
     provider: Optional[str] = None,
     voice_name: Optional[str] = None,
+    speaking_rate: Optional[float] = None,
 ):
-    """Synthesize voice narration for all segments of an approved lesson using Google Cloud TTS."""
+    """Synthesize frozen core voice narration for all segments of an approved lesson."""
     session = memory_store.lessons.get(lesson_id)
     if not session:
         raise HTTPException(status_code=404, detail=f"Lesson '{lesson_id}' not found")
@@ -49,7 +50,8 @@ def synthesize_lesson_audio(
         raise HTTPException(status_code=400, detail="Lesson has no segmented topics to synthesize")
 
     tts_client = get_tts_client(provider=provider)
-    chosen_voice = voice_name or config.tts_voice_name
+    chosen_voice = tts_client.resolve_voice(voice_name or config.tts_voice_name)
+    chosen_rate = speaking_rate if speaking_rate is not None else config.tts_speaking_rate
     synthesized_count = 0
     cached_count = 0
 
@@ -59,26 +61,24 @@ def synthesize_lesson_audio(
             if not text:
                 continue
 
-            cache_key = audio_cache.compute_cache_key(
-                text=text,
-                voice_name=chosen_voice,
-                speaking_rate=config.tts_speaking_rate,
-            )
-            audio_filename = f"{cache_key}.mp3"
+            try:
+                part = synthesize_cached_part(
+                    tts_client=tts_client,
+                    text=text,
+                    voice_name=chosen_voice,
+                    speaking_rate=chosen_rate,
+                )
+            except Exception as err:
+                logger.error("Failed to synthesize segment audio: %s", err)
+                raise HTTPException(status_code=500, detail=f"TTS synthesis failed: {err}")
 
-            if audio_cache.has_audio(cache_key):
+            if part.cached:
                 cached_count += 1
             else:
-                try:
-                    audio_bytes = tts_client.synthesize(text=text, voice_name=chosen_voice)
-                    audio_cache.save_audio(cache_key, audio_bytes)
-                    synthesized_count += 1
-                except Exception as err:
-                    logger.error("Failed to synthesize segment audio: %s", err)
-                    raise HTTPException(status_code=500, detail=f"TTS synthesis failed: {err}")
+                synthesized_count += 1
 
-            seg.audio_file = audio_filename
-            seg.audio_url = f"/api/v1/audio/{audio_filename}"
+            seg.audio_file = f"{part.cache_key}.mp3"
+            seg.audio_url = part.audio_url
 
     # Persist updated session
     if hasattr(memory_store, "_persist"):

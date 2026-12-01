@@ -331,4 +331,52 @@ def test_practice_api_endpoints():
     assert eval_data["new_difficulty"] == "medium"
     assert eval_data["ladder_action"] == "promoted"
 
+    # 3. Submit broken/wrong code -> rejected by real Python sandbox & demoted
+    bad_payload = {
+        "student_id": "student_mohamad_001",
+        "current_difficulty": "medium",
+        "submitted_code": "print('WRONG OUTPUT')\n# two lines > 15 chars",
+        "hints_used": 0,
+    }
+    bad_res = api_test_client.post("/api/v1/practice/prac_api_eval_test/submit", json=bad_payload)
+    assert bad_res.status_code == 200
+    bad_data = bad_res.json()
+    assert bad_data["status"] == "needs_work"
+    assert bad_data["new_difficulty"] == "easy"
+    assert bad_data["ladder_action"] == "demoted"
+
+
+def test_archetype_classifier_passed_concepts_not_struggles_and_dynamic_demotion():
+    """Verify passed concepts don't count as struggles, and failing fast_learners get demoted."""
+    strong_student = StudentProfile(
+        student_id="s_strong",
+        first_name="Nadia",
+        last_name="Sami",
+        email="nadia@alma.edu",
+        student_code="STD-NAD-01",
+        grade_level="Grade 9",
+        current_streak=4,
+        struggling_concepts=[
+            ConceptMasteryItem(concept_id="c1", concept_label="Variables", times_tested=2, times_correct=2, times_wrong=0),
+            ConceptMasteryItem(concept_id="c2", concept_label="Loops", times_tested=2, times_correct=2, times_wrong=0),
+            ConceptMasteryItem(concept_id="c3", concept_label="Functions", times_tested=2, times_correct=2, times_wrong=0),
+        ],
+    )
+    assert ArchetypeClassifier.classify(strong_student) == "fast_learner"
+
+    # Previously fast_learner who is now failing must be dynamically demoted to foundational
+    falling_student = StudentProfile(
+        student_id="s_falling",
+        first_name="Ziad",
+        last_name="Karim",
+        email="ziad@alma.edu",
+        student_code="STD-ZIA-01",
+        grade_level="Grade 9",
+        archetype="fast_learner",
+        struggling_concepts=[
+            ConceptMasteryItem(concept_id="c1", concept_label="Recursion", times_tested=4, times_correct=1, times_wrong=3),
+        ],
+    )
+    assert ArchetypeClassifier.classify(falling_student) == "foundational"
+
 

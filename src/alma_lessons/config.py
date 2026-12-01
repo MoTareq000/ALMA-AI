@@ -21,10 +21,10 @@ class PipelineConfig(BaseSettings):
 
     # LLM Models & Providers
     default_provider: str = Field(default="google", alias="DEFAULT_PROVIDER")
-    default_generator_model: str = Field(default="gemini-3.5-flash-lite", alias="DEFAULT_GENERATOR_MODEL")
-    default_judge_model: str = Field(default="gemini-3.5-flash-lite", alias="DEFAULT_JUDGE_MODEL")  # Reserved, not used yet
-    default_bridge_model: str = Field(default="gemini-3.5-flash-lite", alias="DEFAULT_BRIDGE_MODEL")
-    default_gemini_model: str = Field(default="gemini-3.5-flash-lite", alias="DEFAULT_GEMINI_MODEL")
+    default_generator_model: str = Field(default="gemini-2.5-flash-lite", alias="DEFAULT_GENERATOR_MODEL")
+    default_judge_model: str = Field(default="gemini-2.5-flash-lite", alias="DEFAULT_JUDGE_MODEL")  # Reserved, not used yet
+    default_bridge_model: str = Field(default="gemini-2.5-flash-lite", alias="DEFAULT_BRIDGE_MODEL")
+    default_gemini_model: str = Field(default="gemini-2.5-flash-lite", alias="DEFAULT_GEMINI_MODEL")
     default_groq_model: str = Field(default="llama-3.3-70b-versatile", alias="DEFAULT_GROQ_MODEL")
     default_openrouter_model: str = Field(default="google/gemini-2.5-flash", alias="DEFAULT_OPENROUTER_MODEL")
 

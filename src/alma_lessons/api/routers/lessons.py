@@ -145,10 +145,10 @@ def edit_lesson(lesson_id: str, edit_req: TeacherEditRequest):
         programming_language=old_content.programming_language,
         grade_level=old_content.grade_level,
         target_duration_minutes=session.spec.target_duration_minutes or 15,
-        introduction=edit_req.introduction if edit_req.introduction else old_content.introduction,
+        introduction=edit_req.introduction if edit_req.introduction is not None else old_content.introduction,
         objectives=old_content.objectives,
         sections=edit_req.sections,
-        conclusion=edit_req.conclusion if edit_req.conclusion else old_content.conclusion,
+        conclusion=edit_req.conclusion if edit_req.conclusion is not None else old_content.conclusion,
         puzzles=old_content.puzzles,
         exercises=old_content.exercises,
     )

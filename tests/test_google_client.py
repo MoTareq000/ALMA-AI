@@ -2,9 +2,9 @@ from unittest.mock import patch, MagicMock
 from alma_lessons.llm.google_client import GoogleGeminiLLMClient
 
 def test_google_client_init():
-    client = GoogleGeminiLLMClient(api_key="test_key", default_model="gemini-3.5-flash-lite")
+    client = GoogleGeminiLLMClient(api_key="test_key", default_model="gemini-2.5-flash-lite")
     assert client.api_key == "test_key"
-    assert client.default_model == "gemini-3.5-flash-lite"
+    assert client.default_model == "gemini-2.5-flash-lite"
 
 @patch("alma_lessons.llm.google_client.requests.post")
 def test_google_client_generate_json(mock_post):
@@ -32,4 +32,4 @@ def test_google_client_generate_json(mock_post):
     assert resp.parsed_json == {"result": "success", "count": 42}
     assert resp.prompt_tokens == 15
     assert resp.completion_tokens == 25
-    assert resp.model_name == "gemini-3.5-flash-lite"
+    assert resp.model_name == client.default_model

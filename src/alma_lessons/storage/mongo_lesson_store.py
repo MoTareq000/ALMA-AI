@@ -70,6 +70,7 @@ def _session_to_doc(session: LessonSession) -> Dict[str, Any]:
                 "purpose": s.purpose,
                 "covers_objectives": s.covers_objectives,
                 "blocks": [b.model_dump(exclude_none=True) for b in s.blocks],
+                "whiteboard": s.whiteboard,
                 "diagnostic_check": diag_dict,
                 "remediation_blocks": [b.model_dump(exclude_none=True) for b in s.remediation_blocks],
             }
@@ -105,6 +106,8 @@ def _session_to_doc(session: LessonSession) -> Dict[str, Any]:
             "conclusion": concl_blocks,
             "segments": segments_doc,
             "teacher_feedback": v.teacher_feedback,
+            "rejection_reason": v.rejection_reason,
+            "acknowledged_warnings": v.acknowledged_warnings,
             "created_at": v.created_at,
             # Preserved engine fields for lossless pipeline roundtrips
             "source": v.source,
@@ -210,6 +213,7 @@ def _doc_to_session(doc: Dict[str, Any]) -> LessonSession:
                     purpose=s.get("purpose", ""),
                     covers_objectives=s.get("covers_objectives", []),
                     blocks=blocks,
+                    whiteboard=s.get("whiteboard"),
                     diagnostic_check=diag,
                     remediation_blocks=remed
                 ))
@@ -284,6 +288,46 @@ def _doc_to_session(doc: Dict[str, Any]) -> LessonSession:
     return session
 
 
+class _LiveMongoLessonsDict(dict):
+    """Dict-compatible view over MongoLessonStore._cache that fetches misses live from MongoDB."""
+
+    def __init__(self, store: "MongoLessonStore"):
+        super().__init__()
+        self._store = store
+
+    def _fetch_from_mongo(self, key: str) -> Optional[LessonSession]:
+        col = self._store.collection
+        if col is None or not isinstance(key, str):
+            return None
+        try:
+            filt: Dict[str, Any] = {"lesson_id": key}
+            if ObjectId.is_valid(key):
+                filt = {"$or": [{"_id": ObjectId(key)}, {"lesson_id": key}]}
+            doc = col.find_one(filt)
+            if doc:
+                session = _doc_to_session(doc)
+                super().__setitem__(key, session)
+                if session.lesson_id != key:
+                    super().__setitem__(session.lesson_id, session)
+                return session
+        except Exception as e:
+            logger.warning(f"Live MongoDB lookup failed for lesson '{key}': {e}")
+        return None
+
+    def get(self, key: str, default=None):
+        if super().__contains__(key):
+            return super().__getitem__(key)
+        fetched = self._fetch_from_mongo(key)
+        return fetched if fetched is not None else default
+
+    def __contains__(self, key: object) -> bool:
+        if super().__contains__(key):
+            return True
+        if isinstance(key, str):
+            return self._fetch_from_mongo(key) is not None
+        return False
+
+
 class MongoLessonStore:
     """MongoDB-backed store for managing lessons, version history, and state transitions.
     Fully aligned with ALMA Mongoose schemas (Lesson.model.js) and compatible with Express repositories.
@@ -292,7 +336,8 @@ class MongoLessonStore:
     def __init__(self):
         self.db = get_mongo_db()
         self.collection = self.db["lessons"] if self.db is not None else None
-        self._cache: Dict[str, LessonSession] = {}
+        self.practice_collection = self.db["practice_sets"] if self.db is not None else None
+        self._cache: Dict[str, LessonSession] = _LiveMongoLessonsDict(self)
         self.practice_sets: Dict[str, PracticeSet] = {}
         self._next_id = 1
         self._load_from_db()
@@ -323,21 +368,22 @@ class MongoLessonStore:
             logger.error(f"Failed to load lessons from MongoDB: {e}")
 
     def _persist(self, session: LessonSession):
-        """Save a lesson session to MongoDB using unified Mongoose document structure."""
+        """Save a lesson session to MongoDB using unified Mongoose document structure without clobbering extra fields."""
         self._cache[session.lesson_id] = session
         if self.collection is not None:
             try:
                 doc = _session_to_doc(session)
 
-                # Search filter: match either lesson_id or _id if it's an ObjectId
-                filt = {"lesson_id": session.lesson_id}
+                # Match by MongoDB _id when lesson_id is a valid ObjectId (100% compatible with ALMA JS API)
                 if ObjectId.is_valid(session.lesson_id):
-                    filt = {"$or": [{"lesson_id": session.lesson_id}, {"_id": ObjectId(session.lesson_id)}]}
+                    filt: Dict[str, Any] = {"_id": ObjectId(session.lesson_id)}
+                else:
+                    filt = {"lesson_id": session.lesson_id}
 
-                self.collection.replace_one(
+                self.collection.update_one(
                     filt,
-                    doc,
-                    upsert=True
+                    {"$set": doc},
+                    upsert=True,
                 )
             except Exception as e:
                 logger.error(f"Failed to persist lesson {session.lesson_id} to MongoDB: {e}")
@@ -353,8 +399,11 @@ class MongoLessonStore:
         validation_report: Optional[Dict[str, Any]] = None,
         segmentation: Optional[LessonSegmentation] = None,
     ) -> LessonSession:
-        lesson_id = f"lesson_{self._next_id}"
-        self._next_id += 1
+        if self.collection is not None:
+            lesson_id = str(ObjectId())
+        else:
+            lesson_id = f"lesson_{self._next_id}"
+            self._next_id += 1
 
         v1 = LessonVersionRecord(
             version_no=1,
@@ -503,16 +552,63 @@ class MongoLessonStore:
             self._persist(loaded[lid])
 
     # ----------------------------------------------------
-    # Course Practice Arena (Decoupled in-memory challenge sets)
+    # Course Practice Arena (MongoDB-backed with in-memory fallback)
     # ----------------------------------------------------
     def save_practice_set(self, practice_set: PracticeSet) -> PracticeSet:
         self.practice_sets[practice_set.practice_id] = practice_set
+        if self.practice_collection is not None:
+            try:
+                doc = practice_set.model_dump()
+                if practice_set.course_id and ObjectId.is_valid(practice_set.course_id):
+                    doc["course_id"] = ObjectId(practice_set.course_id)
+                if practice_set.module_id and ObjectId.is_valid(practice_set.module_id):
+                    doc["module_id"] = ObjectId(practice_set.module_id)
+                doc["updated_at"] = datetime.datetime.now(datetime.timezone.utc)
+                self.practice_collection.update_one(
+                    {"practice_id": practice_set.practice_id},
+                    {"$set": doc},
+                    upsert=True,
+                )
+            except Exception as e:
+                logger.warning(f"Failed to persist practice_set {practice_set.practice_id} to MongoDB: {e}")
         return practice_set
 
+    def _doc_to_practice_set(self, doc: Dict[str, Any]) -> PracticeSet:
+        clean = {k: (str(v) if isinstance(v, ObjectId) else v) for k, v in doc.items() if k != "_id"}
+        return PracticeSet.model_validate(clean)
+
     def get_practice_set(self, practice_id: str) -> Optional[PracticeSet]:
+        if self.practice_collection is not None:
+            try:
+                filt: Dict[str, Any] = {"practice_id": practice_id}
+                if ObjectId.is_valid(practice_id):
+                    filt = {"$or": [{"practice_id": practice_id}, {"_id": ObjectId(practice_id)}]}
+                doc = self.practice_collection.find_one(filt)
+                if doc:
+                    p = self._doc_to_practice_set(doc)
+                    self.practice_sets[p.practice_id] = p
+                    return p
+            except Exception as e:
+                logger.warning(f"Failed to read practice_set {practice_id} from MongoDB: {e}")
         return self.practice_sets.get(practice_id)
 
     def list_practice_sets(self, course_id: Optional[str] = None) -> List[PracticeSet]:
+        if self.practice_collection is not None:
+            try:
+                query: Dict[str, Any] = {}
+                if course_id:
+                    if ObjectId.is_valid(course_id):
+                        query = {"$or": [{"course_id": ObjectId(course_id)}, {"course_id": course_id}]}
+                    else:
+                        query = {"course_id": course_id}
+                results = []
+                for doc in self.practice_collection.find(query).sort("created_at", -1):
+                    p = self._doc_to_practice_set(doc)
+                    self.practice_sets[p.practice_id] = p
+                    results.append(p)
+                return results
+            except Exception as e:
+                logger.warning(f"Failed to list practice_sets from MongoDB: {e}")
         if course_id:
             return [p for p in self.practice_sets.values() if p.course_id == course_id]
         return list(self.practice_sets.values())

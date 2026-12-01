@@ -35,6 +35,8 @@ class EdgeTTSClient(BaseTTSClient):
         - en-GB-RyanNeural (Friendly British male)
     """
 
+    provider_name = "edge"
+
     def synthesize(
         self,
         text: str,

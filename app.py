@@ -33,7 +33,6 @@ from alma_lessons.classification import ArchetypeClassifier, ARCHETYPES_INFO
 from alma_lessons.api.client import AlmaApiClient
 from alma_lessons.config import config
 from alma_lessons.tts import (
-    audio_cache,
     GoogleCloudTTSClient,
     FakeTTSClient,
     GTTSClient,
@@ -41,6 +40,10 @@ from alma_lessons.tts import (
     KokoroTTSClient,
     ElevenLabsTTSClient,
     build_personalized_script,
+    synthesize_cached_part,
+    get_cached_part_if_exists,
+    get_cached_slide_audio_bundle,
+    build_slide_audio_bundle,
 )
 from alma_lessons.tts.elevenlabs_tts import ELEVENLABS_VOICE_MAP
 
@@ -214,6 +217,53 @@ def render_state_badge(state: LessonState):
         cls = "badge-validating"
     return f'<span class="badge {cls}">{state.value}</span>'
 
+
+def sync_lessons_from_backend():
+    """Pull latest lessons from FastAPI backend into local memory_store."""
+    try:
+        remote_sessions = api_client.sync_all_lessons()
+        for lid, s_dict in remote_sessions.items():
+            memory_store.lessons[lid] = LessonSession.model_validate(s_dict)
+    except Exception:
+        pass
+
+
+def render_student_selector(select_label: str, key_prefix: str):
+    """Safely select an active StudentProfile, offering one-click demo seeding if empty."""
+    students = student_repository.list_students()
+    if not students:
+        default_stu = student_repository.get_default_student()
+        students = [default_stu] if default_stu else []
+
+    if not students:
+        st.warning("No student profiles found. Enable `ALMA_SEED_DEMO_DATA=true` or create a demo student below.")
+        if st.button("➕ Create Demo Student (Alex Smith)", key=f"{key_prefix}_create_demo_stu"):
+            from alma_lessons.storage.student_repository import StudentProfile, StudentPreferences
+            demo = StudentProfile(
+                student_id="STU-1001",
+                first_name="Alex",
+                last_name="Smith",
+                email="alex.smith@alma.edu",
+                student_code="STU-1001",
+                grade_level="Grade 8",
+                school_name="ALMA Academy",
+                current_streak=3,
+                preferences=StudentPreferences(preferred_voice="Alice"),
+            )
+            student_repository.create_student(demo)
+            st.rerun()
+        return None
+
+    options = {s.student_id: f"{s.first_name} {s.last_name} ({s.grade_level})" for s in students}
+    chosen_id = st.selectbox(
+        select_label,
+        options=list(options.keys()),
+        format_func=lambda x: options[x],
+        index=0,
+        key=f"{key_prefix}_stu_select",
+    )
+    return student_repository.get_student(chosen_id) or students[0]
+
 # ==========================================
 # SIDEBAR: Configuration & Session Controls
 # ==========================================
@@ -224,20 +274,21 @@ with st.sidebar:
 
     backend_online = api_client.is_healthy()
     if backend_online:
-        # Sync remote sessions from FastAPI backend so all tabs and dropdowns stay current
-        try:
-            remote_sessions = api_client.sync_all_lessons()
-            for lid, s_dict in remote_sessions.items():
-                memory_store.lessons[lid] = LessonSession.model_validate(s_dict)
-        except Exception:
-            pass
+        # Sync once on session startup (explicit mutations & Sync button keep it fresh without wiping local state)
+        if not st.session_state.get("backend_synced_once"):
+            sync_lessons_from_backend()
+            st.session_state.backend_synced_once = True
 
         st.markdown("""
-        <div style="background-color: rgba(16, 185, 129, 0.12); border: 1px solid #10B981; border-radius: 8px; padding: 0.6rem 0.8rem; margin-top: 0.4rem; margin-bottom: 0.8rem;">
+        <div style="background-color: rgba(16, 185, 129, 0.12); border: 1px solid #10B981; border-radius: 8px; padding: 0.6rem 0.8rem; margin-top: 0.4rem; margin-bottom: 0.5rem;">
             <span style="color: #10B981; font-weight: 700; font-size: 0.85rem;">🟢 FastAPI Backend: Online</span><br>
             <span style="font-size: 0.75rem; opacity: 0.85;">Listening on <code>http://127.0.0.1:8000</code></span>
         </div>
         """, unsafe_allow_html=True)
+        if st.button("🔄 Sync Lessons from Backend", use_container_width=True, key="btn_manual_backend_sync"):
+            sync_lessons_from_backend()
+            st.toast("Synced lessons from FastAPI backend.", icon="🔄")
+            st.rerun()
     else:
         st.markdown("""
         <div style="background-color: rgba(239, 68, 68, 0.12); border: 1px solid #EF4444; border-radius: 8px; padding: 0.6rem 0.8rem; margin-top: 0.4rem; margin-bottom: 0.8rem;">
@@ -256,9 +307,9 @@ with st.sidebar:
         api_key = st.text_input("Gemini API Key", value=config.gemini_api_key, type="password")
         generator_model = st.selectbox(
             "Generator Model",
-            ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-flash-lite-latest", "gemini-flash-latest"],
+            ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-flash-lite-latest", "gemini-flash-latest"],
             index=0,
-            help="gemini-3.5-flash-lite offers 500 requests/day for free!"
+            help="gemini-2.5-flash-lite is fast, cost-efficient, and reliable on Google AI Studio."
         )
         client = GoogleGeminiLLMClient(api_key=api_key, default_model=generator_model)
     elif provider == "Groq":
@@ -600,12 +651,7 @@ with tab_create:
                         callback=lambda msg, pct: (progress_bar.progress(pct), status_text.info(f"⏳ [{int(pct*100)}%] {msg}"))
                     )
                     new_lesson_id = completed_job["lesson_id"]
-                    try:
-                        remote_sessions = api_client.sync_all_lessons()
-                        for lid, s_dict in remote_sessions.items():
-                            memory_store.lessons[lid] = LessonSession.model_validate(s_dict)
-                    except Exception:
-                        pass
+                    sync_lessons_from_backend()
                     st.session_state.selected_lesson_id = new_lesson_id
                     progress_bar.progress(1.0)
                     status_text.success("✅ Lesson generated via FastAPI backend and validated successfully!")
@@ -868,41 +914,55 @@ with tab_review:
                     new_intro = [Block(type="paragraph", text=p) for p in edited_intro_text.split("\n\n") if p.strip()]
                     new_concl = [Block(type="paragraph", text=p) for p in edited_concl_text.split("\n\n") if p.strip()]
 
-                    edited_content = LessonContent(
-                        title=edited_title,
-                        programming_language=lesson_data.programming_language,
-                        grade_level=lesson_data.grade_level,
-                        target_duration_minutes=current_session.spec.target_duration_minutes or 15,
-                        introduction=new_intro if new_intro else lesson_data.introduction,
-                        objectives=lesson_data.objectives,
-                        sections=edited_sections,
-                        conclusion=new_concl if new_concl else lesson_data.conclusion,
-                        puzzles=lesson_data.puzzles,
-                        exercises=lesson_data.exercises,
-                    )
+                    if backend_online:
+                        try:
+                            api_client.edit_lesson(
+                                lesson_id=current_session.lesson_id,
+                                title=edited_title,
+                                sections=[s.model_dump() for s in edited_sections],
+                                intro=[b.model_dump() for b in (new_intro or lesson_data.introduction)],
+                                concl=[b.model_dump() for b in (new_concl or lesson_data.conclusion)],
+                            )
+                            sync_lessons_from_backend()
+                            st.success("Saved edits as a new backend version with synchronized segments!")
+                            st.rerun()
+                        except Exception as edit_err:
+                            st.error(f"Failed to save edits to backend: {edit_err}")
+                    else:
+                        edited_content = LessonContent(
+                            title=edited_title,
+                            programming_language=lesson_data.programming_language,
+                            grade_level=lesson_data.grade_level,
+                            target_duration_minutes=current_session.spec.target_duration_minutes or 15,
+                            introduction=new_intro if new_intro else lesson_data.introduction,
+                            objectives=lesson_data.objectives,
+                            sections=edited_sections,
+                            conclusion=new_concl if new_concl else lesson_data.conclusion,
+                            puzzles=lesson_data.puzzles,
+                            exercises=lesson_data.exercises,
+                        )
 
-                    # Re-run fast validation on teacher edits
-                    validator = ValidationRunner()
-                    reval_report = validator.run(edited_content, current_session.spec)
+                        # Re-run fast validation on teacher edits
+                        validator = ValidationRunner()
+                        reval_report = validator.run(edited_content, current_session.spec)
 
+                        # Re-segment so speech segments stay synchronized with teacher edits
+                        segmenter = BasicLessonSegmenter()
+                        pipeline = LessonGenerationPipeline(llm_client=client)
+                        new_seg = segmenter.segment_lesson(
+                            edited_content,
+                            spec=current_session.spec,
+                            topic_assessment_generator=pipeline.generate_topic_micro_checks
+                        )
 
-                    # Re-segment so speech segments stay synchronized with teacher edits
-                    segmenter = BasicLessonSegmenter()
-                    pipeline = LessonGenerationPipeline(llm_client=client)
-                    new_seg = segmenter.segment_lesson(
-                        edited_content,
-                        spec=current_session.spec,
-                        topic_assessment_generator=pipeline.generate_topic_micro_checks
-                    )
-
-                    new_ver = memory_store.add_teacher_edit(
-                        lesson_id=current_session.lesson_id,
-                        edited_content=edited_content,
-                        revalidation_report=reval_report,
-                        segmentation=new_seg
-                    )
-                    st.success(f"Saved edits as version v{new_ver.version_no} with synchronized segments!")
-                    st.rerun()
+                        new_ver = memory_store.add_teacher_edit(
+                            lesson_id=current_session.lesson_id,
+                            edited_content=edited_content,
+                            revalidation_report=reval_report,
+                            segmentation=new_seg
+                        )
+                        st.success(f"Saved edits as version v{new_ver.version_no} with synchronized segments!")
+                        st.rerun()
 
         # ==========================================
         # TEACHER ACTION BAR (Approve / Reject / Regenerate)
@@ -919,11 +979,18 @@ with tab_review:
             warnings = report.get("warnings", [])
 
             if st.button("✅ Approve Lesson", type="primary", disabled=has_blocking, use_container_width=True):
-                memory_store.approve_lesson(
-                    lesson_id=current_session.lesson_id,
-                    acknowledged_warnings=warnings,
-                    segmentation=version_record.segmentation
-                )
+                if backend_online:
+                    try:
+                        api_client.approve_lesson(current_session.lesson_id, acknowledged_warnings=warnings)
+                        sync_lessons_from_backend()
+                    except Exception as app_err:
+                        st.error(f"Backend approval failed: {app_err}")
+                else:
+                    memory_store.approve_lesson(
+                        lesson_id=current_session.lesson_id,
+                        acknowledged_warnings=warnings,
+                        segmentation=version_record.segmentation
+                    )
                 st.success("🎉 Lesson Approved! Prose, exercises, and audio segments validated.")
                 st.rerun()
 
@@ -937,7 +1004,15 @@ with tab_review:
             with st.popover("❌ Reject Lesson", use_container_width=True):
                 rejection_reason = st.text_input("Reason for rejection", placeholder="e.g. Scope unsuitable for grade level.")
                 if st.button("Confirm Rejection", type="secondary"):
-                    memory_store.reject_lesson(current_session.lesson_id, rejection_reason or "Rejected by teacher")
+                    reason_val = rejection_reason or "Rejected by teacher"
+                    if backend_online:
+                        try:
+                            api_client.reject_lesson(current_session.lesson_id, reason_val)
+                            sync_lessons_from_backend()
+                        except Exception as rej_err:
+                            st.error(f"Backend rejection failed: {rej_err}")
+                    else:
+                        memory_store.reject_lesson(current_session.lesson_id, reason_val)
                     st.warning("Lesson marked as Rejected.")
                     st.rerun()
 
@@ -950,29 +1025,44 @@ with tab_review:
                 )
                 if st.button("Start Regeneration Pass", type="primary"):
                     with st.spinner("Regenerating lesson with feedback & segments..."):
-                        pipeline = LessonGenerationPipeline(llm_client=client)
-                        new_lesson, _ = pipeline.run(current_session.spec, teacher_feedback=feedback_text)
+                        if backend_online:
+                            try:
+                                provider_key = "gemini" if "Google" in provider else ("groq" if "Groq" in provider else "openrouter")
+                                regen_job = api_client.regenerate_lesson(
+                                    lesson_id=current_session.lesson_id,
+                                    feedback=feedback_text or "Improve clarity and examples",
+                                    provider=provider_key,
+                                    model=generator_model,
+                                )
+                                api_client.poll_job_until_complete(regen_job["job_id"], poll_interval=1.0)
+                                sync_lessons_from_backend()
+                                st.success("Regeneration completed on backend with synchronized segments!")
+                                st.rerun()
+                            except Exception as regen_err:
+                                st.error(f"Backend regeneration failed: {regen_err}")
+                        else:
+                            pipeline = LessonGenerationPipeline(llm_client=client)
+                            new_lesson, _ = pipeline.run(current_session.spec, teacher_feedback=feedback_text)
 
-                        segmenter = BasicLessonSegmenter()
-                        new_seg = segmenter.segment_lesson(
-                            new_lesson,
-                            spec=current_session.spec,
-                            topic_assessment_generator=pipeline.generate_topic_micro_checks
-                        )
+                            segmenter = BasicLessonSegmenter()
+                            new_seg = segmenter.segment_lesson(
+                                new_lesson,
+                                spec=current_session.spec,
+                                topic_assessment_generator=pipeline.generate_topic_micro_checks
+                            )
 
-                        validator = ValidationRunner()
-                        new_report = validator.run(new_lesson, current_session.spec)
+                            validator = ValidationRunner()
+                            new_report = validator.run(new_lesson, current_session.spec)
 
-
-                        new_ver = memory_store.add_regeneration(
-                            lesson_id=current_session.lesson_id,
-                            new_content=new_lesson,
-                            feedback=feedback_text,
-                            validation_report=new_report
-                        )
-                        new_ver.segmentation = new_seg
-                        st.success("Regeneration completed as new version with segments!")
-                        st.rerun()
+                            new_ver = memory_store.add_regeneration(
+                                lesson_id=current_session.lesson_id,
+                                new_content=new_lesson,
+                                feedback=feedback_text,
+                                validation_report=new_report
+                            )
+                            new_ver.segmentation = new_seg
+                            st.success("Regeneration completed as new version with segments!")
+                            st.rerun()
 
 # ----------------------------------------------------
 # TAB 3: AUTOMATED VALIDATION REPORT
@@ -1090,6 +1180,8 @@ with tab_segments:
                         topic_assessment_generator=pipeline.generate_topic_micro_checks
                     )
                     curr_v.segmentation = seg_data
+                    if hasattr(memory_store, "_persist"):
+                        memory_store._persist(current_session)
                 st.success("Segments and Micro-Checks created!")
                 st.rerun()
 
@@ -1103,10 +1195,13 @@ with tab_segments:
             # Voice Synthesizer Control Bar
             st.markdown("""
             <div style="background-color: rgba(59, 130, 246, 0.08); border: 1px solid #3B82F6; border-radius: 8px; padding: 0.8rem 1.0rem; margin-top: 0.8rem; margin-bottom: 0.8rem;">
-                <span style="font-weight: 700; color: #3B82F6;">🎙️ Google Cloud Journey Speech Studio</span><br>
-                <span style="font-size: 0.85rem; opacity: 0.9;">Synthesize human-grade teacher narration for every approved segment. Audio is cached locally to eliminate duplicate synthesis costs.</span>
+                <span style="font-weight: 700; color: #3B82F6;">🎙️ ALMA Speech Studio (Frozen Core Audio Cache)</span><br>
+                <span style="font-size: 0.85rem; opacity: 0.9;">Synthesize teacher narration once for every approved core segment. Audio is cached by provider, voice, and speed so every student reuses it at zero duplicate cost.</span>
             </div>
             """, unsafe_allow_html=True)
+
+            active_tts_preview = get_active_tts_client()
+            active_provider_name = getattr(active_tts_preview, "provider_name", "default")
 
             col_tts1, col_tts2 = st.columns([1.8, 1.2])
             with col_tts1:
@@ -1122,19 +1217,22 @@ with tab_segments:
                         s_text = s.narration_text.strip()
                         if not s_text:
                             continue
-                        c_key = audio_cache.compute_cache_key(s_text, voice_name=chosen_voice, speaking_rate=voice_rate)
-                        if audio_cache.has_audio(c_key):
-                            cached_n += 1
-                        else:
-                            try:
-                                a_bytes = tts_client.synthesize(s_text, voice_name=chosen_voice, speaking_rate=voice_rate)
-                                audio_cache.save_audio(c_key, a_bytes)
+                        try:
+                            part = synthesize_cached_part(
+                                tts_client=tts_client,
+                                text=s_text,
+                                voice_name=chosen_voice,
+                                speaking_rate=voice_rate,
+                            )
+                            if part.cached:
+                                cached_n += 1
+                            else:
                                 synth_n += 1
-                            except Exception as err:
-                                st.error(f"Failed to synthesize segment #{s.order_in_lesson}: {err}")
-                                break
-                        s.audio_file = f"{c_key}.mp3"
-                        s.audio_url = f"/api/v1/audio/{c_key}.mp3"
+                            s.audio_file = f"{part.cache_key}.mp3"
+                            s.audio_url = part.audio_url
+                        except Exception as err:
+                            st.error(f"Failed to synthesize segment #{s.order_in_lesson}: {err}")
+                            break
                         p_bar.progress((idx + 1) / max(len(all_segs), 1))
                     if hasattr(memory_store, "_persist"):
                         memory_store._persist(current_session)
@@ -1177,11 +1275,15 @@ with tab_segments:
                         """, unsafe_allow_html=True)
 
                         # Teacher Audio Preview Player
-                        c_key = audio_cache.compute_cache_key(seg.narration_text, voice_name=chosen_voice, speaking_rate=voice_rate)
-                        cached_audio = audio_cache.get_audio_path(c_key)
-                        if cached_audio and cached_audio.is_file():
-                            st.markdown("🔊 **Synthesized Teacher Voice (Google Journey):**")
-                            st.audio(str(cached_audio), format="audio/mp3")
+                        cached_part = get_cached_part_if_exists(
+                            seg.narration_text,
+                            voice_name=active_tts_preview.resolve_voice(chosen_voice),
+                            speaking_rate=voice_rate,
+                            provider=active_provider_name,
+                        )
+                        if cached_part and cached_part.audio_path and cached_part.audio_path.is_file():
+                            st.markdown(f"🔊 **Synthesized Teacher Voice ({tts_engine.split('(')[0].strip()}):**")
+                            st.audio(str(cached_part.audio_path), format="audio/mp3")
                         else:
                             c_a1, c_a2 = st.columns([2.5, 1])
                             with c_a1:
@@ -1190,10 +1292,14 @@ with tab_segments:
                                 if st.button(f"🔊 Synthesize Voice #{seg.order_in_lesson}", key=f"btn_seg_{seg.order_in_lesson}"):
                                     tts_client = get_active_tts_client()
                                     try:
-                                        a_bytes = tts_client.synthesize(seg.narration_text, voice_name=chosen_voice, speaking_rate=voice_rate)
-                                        audio_cache.save_audio(c_key, a_bytes)
-                                        seg.audio_file = f"{c_key}.mp3"
-                                        seg.audio_url = f"/api/v1/audio/{c_key}.mp3"
+                                        part = synthesize_cached_part(
+                                            tts_client=tts_client,
+                                            text=seg.narration_text,
+                                            voice_name=chosen_voice,
+                                            speaking_rate=voice_rate,
+                                        )
+                                        seg.audio_file = f"{part.cache_key}.mp3"
+                                        seg.audio_url = part.audio_url
                                         if hasattr(memory_store, "_persist"):
                                             memory_store._persist(current_session)
                                         st.rerun()
@@ -1262,21 +1368,12 @@ with tab_runtime:
     """)
 
     # 1. Student Profile Selector & Overview
-    all_students = student_repository.list_students()
-    if not all_students:
-        mohamad_default = student_repository.get_default_student()
-        all_students = [mohamad_default] if mohamad_default else []
-
-    s_options = {s.student_id: f"{s.first_name} {s.last_name} ({s.grade_level})" for s in all_students}
     col_stu1, col_stu2 = st.columns([1.5, 2.5])
     with col_stu1:
-        selected_stu_id = st.selectbox(
-            "Select Student Profile",
-            options=list(s_options.keys()),
-            format_func=lambda x: s_options[x],
-            index=0
-        )
-    active_student = student_repository.get_student(selected_stu_id) or all_students[0]
+        active_student = render_student_selector("Select Student Profile", key_prefix="tab5")
+
+    if active_student is None:
+        st.stop()
 
     with col_stu2:
         detected_archetype = ArchetypeClassifier.classify(active_student)
@@ -1381,7 +1478,11 @@ with tab_runtime:
 
             def get_student_tab_tts():
                 if stu_tts_choice.startswith("ElevenLabs"):
-                    k = config.elevenlabs_api_key or os.environ.get("ELEVENLABS_API_KEY", "")
+                    k = (
+                        (eleven_api_key_input if 'eleven_api_key_input' in globals() and eleven_api_key_input else "")
+                        or config.elevenlabs_api_key
+                        or os.environ.get("ELEVENLABS_API_KEY", "")
+                    )
                     return ElevenLabsTTSClient(api_key=k)
                 elif stu_tts_choice.startswith("Edge Neural"):
                     return EdgeTTSClient()
@@ -1389,6 +1490,10 @@ with tab_runtime:
                     return GTTSClient()
                 else:
                     return GoogleCloudTTSClient(allow_fallback=True)
+
+            stu_tts_client = get_student_tab_tts()
+            stu_provider_name = getattr(stu_tts_client, "provider_name", "default")
+            stu_canonical_voice = stu_tts_client.resolve_voice(stu_active_voice)
 
             # Compute personalized script for active student on this slide with archetype tuning
             p_prefix, p_core, p_suffix, p_full_script = build_personalized_script(
@@ -1406,38 +1511,60 @@ with tab_runtime:
                 use_personalized_audio = st.toggle(
                     f"🎙️ Speak Personalized Script for **{active_student.first_name}** ({arch_meta['name']})",
                     value=True,
-                    help="When enabled, the voice explicitly speaks the student's name, acknowledges their streak/struggles, and adapts tone to their archetype."
+                    help="When enabled, core narration is reused from O(1) cache and only short Prefix/Suffix wrappers are synthesized per student."
                 )
             with col_mode2:
                 if st.button(f"⚡ Batch Synthesize All {total_slides} Slides for {active_student.first_name}", use_container_width=True):
-                    with st.spinner(f"Synthesizing all {total_slides} personalized slides for {active_student.first_name}..."):
-                        t_client = get_student_tab_tts()
+                    with st.spinner(f"Stitching & caching all {total_slides} slides for {active_student.first_name}..."):
                         p_bar = st.progress(0.0)
+                        total_new_chars = 0
+                        batch_errors = []
                         for s_i, seg_item in enumerate(all_slides):
-                            _, _, _, s_full = build_personalized_script(
-                                active_student, seg_item, s_i, total_slides, lesson_data.title, archetype=selected_archetype
-                            )
-                            k = audio_cache.compute_cache_key(s_full, voice_name=stu_active_voice, speaking_rate=voice_rate)
-                            if not audio_cache.has_audio(k):
-                                try:
-                                    b = t_client.synthesize(s_full, voice_name=stu_active_voice, speaking_rate=voice_rate)
-                                    audio_cache.save_audio(k, b)
-                                except Exception:
-                                    pass
+                            try:
+                                bundle_item = build_slide_audio_bundle(
+                                    tts_client=stu_tts_client,
+                                    student=active_student,
+                                    segment=seg_item,
+                                    slide_idx=s_i,
+                                    total_slides=total_slides,
+                                    voice_name=stu_canonical_voice,
+                                    speaking_rate=voice_rate,
+                                    lesson_title=lesson_data.title,
+                                    archetype=selected_archetype,
+                                    use_personalized=use_personalized_audio,
+                                )
+                                total_new_chars += bundle_item.newly_synthesized_chars
+                            except Exception as batch_err:
+                                batch_errors.append(f"Slide {s_i + 1}: {batch_err}")
                             p_bar.progress((s_i + 1) / total_slides)
-                        st.success(f"All {total_slides} slides personalized and audio-cached for {active_student.first_name}!")
+                        if batch_errors:
+                            st.warning(f"Completed with errors: {'; '.join(batch_errors)}")
+                        else:
+                            st.success(
+                                f"All {total_slides} slides ready for {active_student.first_name}! "
+                                f"({total_new_chars} new chars synthesized; frozen core reused from cache where present.)"
+                            )
                         st.rerun()
 
-            # Determine active script and audio path
-            script_to_speak = p_full_script if use_personalized_audio else current_seg.narration_text
-            c_key = audio_cache.compute_cache_key(script_to_speak, voice_name=stu_active_voice, speaking_rate=voice_rate)
-            audio_path = audio_cache.get_audio_path(c_key)
+            # Check if O(1) core + wrapper parts are already cached for sequential playback
+            cached_bundle = get_cached_slide_audio_bundle(
+                student=active_student,
+                segment=current_seg,
+                slide_idx=slide_idx,
+                total_slides=total_slides,
+                voice_name=stu_canonical_voice,
+                speaking_rate=voice_rate,
+                provider=stu_provider_name,
+                lesson_title=lesson_data.title,
+                archetype=selected_archetype,
+                use_personalized=use_personalized_audio,
+            )
 
             # 2. Audio Player & Dynamic Script Breakdown
             if use_personalized_audio:
                 st.markdown(f"""
                 <div style="background-color: rgba(139, 92, 246, 0.08); border: 1px solid #8B5CF6; border-radius: 10px; padding: 1.0rem 1.2rem; margin-bottom: 1.0rem;">
-                    <span style="font-size: 0.80rem; font-weight: 700; color: #8B5CF6; text-transform: uppercase;">🎭 Spoken Personalized Script (Live Voice):</span><br>
+                    <span style="font-size: 0.80rem; font-weight: 700; color: #8B5CF6; text-transform: uppercase;">🎭 Spoken Personalized Script (Prefix + Frozen Core + Suffix):</span><br>
                     <span style="color: #A855F7; font-weight: 600;">{p_prefix}</span>
                     <span style="color: var(--text-color, inherit);"> {p_core} </span>
                     <span style="color: #3B82F6; font-weight: 600;">{p_suffix}</span>
@@ -1446,20 +1573,41 @@ with tab_runtime:
 
             col_audio1, col_audio2 = st.columns([2.5, 1.2])
             with col_audio1:
-                if audio_path and audio_path.is_file():
-                    player_label = f"🔊 Spoken Audio ({active_student.first_name}'s Personalized Voice):" if use_personalized_audio else "🔊 Standard Lesson Audio:"
+                if cached_bundle and cached_bundle.stitched_bytes:
+                    player_label = f"🔊 Spoken Audio ({active_student.first_name}'s Stitched Voice):" if use_personalized_audio else "🔊 Standard Core Lesson Audio:"
                     st.markdown(f"**{player_label}**")
-                    st.audio(str(audio_path), format="audio/mp3")
+                    st.audio(cached_bundle.stitched_bytes, format="audio/mp3")
+                    if use_personalized_audio:
+                        st.caption(
+                            f"🟢 Core cached (`{cached_bundle.core.provider_used}`) | "
+                            f"🟣 Prefix ({len(p_prefix)} chars) + Suffix ({len(p_suffix)} chars) stitched seamlessly"
+                        )
                 else:
-                    st.caption("Personalized audio not yet synthesized for this slide.")
+                    core_exists = get_cached_part_if_exists(
+                        p_core, voice_name=stu_canonical_voice, speaking_rate=voice_rate, provider=stu_provider_name
+                    )
+                    if core_exists and use_personalized_audio:
+                        st.caption("🟢 Core narration is already cached! Click to synthesize only the short Prefix & Suffix wrappers.")
+                    else:
+                        st.caption("Audio not yet cached for this slide.")
             with col_audio2:
-                if not (audio_path and audio_path.is_file()):
-                    synth_btn_label = f"⚡ Synthesize Voice for {active_student.first_name}" if use_personalized_audio else "⚡ Synthesize Slide Audio"
+                if not (cached_bundle and cached_bundle.stitched_bytes):
+                    synth_btn_label = f"⚡ Synthesize Wrappers for {active_student.first_name}" if use_personalized_audio else "⚡ Synthesize Slide Audio"
                     if st.button(synth_btn_label, type="primary"):
-                        tts_client = get_student_tab_tts()
                         try:
-                            a_bytes = tts_client.synthesize(script_to_speak, voice_name=stu_active_voice, speaking_rate=voice_rate)
-                            audio_cache.save_audio(c_key, a_bytes)
+                            bundle = build_slide_audio_bundle(
+                                tts_client=stu_tts_client,
+                                student=active_student,
+                                segment=current_seg,
+                                slide_idx=slide_idx,
+                                total_slides=total_slides,
+                                voice_name=stu_canonical_voice,
+                                speaking_rate=voice_rate,
+                                lesson_title=lesson_data.title,
+                                archetype=selected_archetype,
+                                use_personalized=use_personalized_audio,
+                            )
+                            st.toast(f"Synthesized {bundle.newly_synthesized_chars} chars (Core cached: {bundle.core.cached})", icon="🎙️")
                             st.rerun()
                         except Exception as e:
                             st.error(f"TTS Error: {e}")
@@ -1769,22 +1917,12 @@ with tab_practice:
         st.info("No practice challenge set selected. Choose or generate one above to begin practicing!")
     else:
         # Active Student Context for Practice Arena
-        all_students = student_repository.list_students()
-        if not all_students:
-            mohamad_default = student_repository.get_default_student()
-            all_students = [mohamad_default] if mohamad_default else []
-        s_options = {s.student_id: f"{s.first_name} {s.last_name} ({s.grade_level})" for s in all_students}
-
         prac_stu_col1, prac_stu_col2 = st.columns([1.5, 2.5])
         with prac_stu_col1:
-            prac_stu_id = st.selectbox(
-                "Practicing Student",
-                options=list(s_options.keys()),
-                format_func=lambda x: s_options[x],
-                index=0,
-                key="prac_stu_selector"
-            )
-        prac_student = student_repository.get_student(prac_stu_id) or all_students[0]
+            prac_student = render_student_selector("Practicing Student", key_prefix="tab6")
+
+        if prac_student is None:
+            st.stop()
 
         with prac_stu_col2:
             prac_archetype = ArchetypeClassifier.classify(prac_student)
@@ -1954,31 +2092,29 @@ with tab_practice:
                             "submitted_code": student_code_solution,
                             "hints_used": st.session_state[hints_key],
                         }
+                        eval_res = None
                         if backend_online:
                             try:
                                 eval_res = api_client.submit_practice_code(active_practice.practice_id, sub_payload)
                             except Exception:
-                                # In-process fallback
-                                is_mod = (student_code_solution.strip() != matched_exercise.starter_code.strip() and len(student_code_solution.strip()) > 15)
-                                has_subs = len(student_code_solution.strip().split("\n")) >= 2
-                                is_corr = is_mod and has_subs
-                                next_lvl = DifficultyLadder.promote(current_diff) if is_corr else DifficultyLadder.demote(current_diff)
-                                eval_res = {
-                                    "status": "correct" if is_corr else "needs_work",
-                                    "new_difficulty": next_lvl,
-                                    "ladder_action": "promoted" if is_corr and next_lvl != current_diff else ("max_mastery" if is_corr else "demoted"),
-                                    "feedback": f"Outstanding work! Solved at {current_diff.upper()} level." if is_corr else "Solution needs refinement.",
-                                }
-                        else:
-                            is_mod = (student_code_solution.strip() != matched_exercise.starter_code.strip() and len(student_code_solution.strip()) > 15)
-                            has_subs = len(student_code_solution.strip().split("\n")) >= 2
-                            is_corr = is_mod and has_subs
+                                eval_res = None
+
+                        if eval_res is None:
+                            from alma_lessons.generation.code_runner import evaluate_practice_code
+                            run_out = evaluate_practice_code(
+                                submitted_code=student_code_solution,
+                                expected_output=matched_exercise.expected_output,
+                                language=active_practice.programming_language,
+                                starter_code=matched_exercise.starter_code,
+                            )
+                            is_corr = run_out["passed"]
                             next_lvl = DifficultyLadder.promote(current_diff) if is_corr else DifficultyLadder.demote(current_diff)
+                            err_msg = run_out.get("error") or "Output did not match expected output."
                             eval_res = {
                                 "status": "correct" if is_corr else "needs_work",
                                 "new_difficulty": next_lvl,
                                 "ladder_action": "promoted" if is_corr and next_lvl != current_diff else ("max_mastery" if is_corr else "demoted"),
-                                "feedback": f"Outstanding work! Solved at {current_diff.upper()} level." if is_corr else "Solution needs refinement.",
+                                "feedback": f"Outstanding work! Solved at {current_diff.upper()} level." if is_corr else f"Solution needs refinement ({err_msg}).",
                             }
 
                         if eval_res.get("status") == "correct":

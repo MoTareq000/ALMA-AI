@@ -1,7 +1,7 @@
 import base64
 import os
 import requests
-from typing import Optional
+from typing import Optional, Tuple
 import structlog
 from .interface import BaseTTSClient
 from ..config import config
@@ -43,6 +43,11 @@ class GoogleCloudTTSClient(BaseTTSClient):
     with automatic graceful fallback to zero-config Google TTS (gTTS) if GCP credentials are absent.
     """
 
+    provider_name = "google_cloud"
+
+    def resolve_voice(self, voice_name: Optional[str] = None) -> str:
+        return voice_name or config.tts_voice_name or "en-US-Journey-F"
+
     def __init__(self, api_key: Optional[str] = None, allow_fallback: bool = True):
         self.api_key = api_key or config.gcp_tts_api_key or config.gemini_api_key
         self.endpoint_url = "https://texttospeech.googleapis.com/v1/text:synthesize"
@@ -54,6 +59,17 @@ class GoogleCloudTTSClient(BaseTTSClient):
         voice_name: Optional[str] = None,
         speaking_rate: Optional[float] = None,
     ) -> bytes:
+        audio_bytes, _, _ = self.synthesize_with_metadata(
+            text=text, voice_name=voice_name, speaking_rate=speaking_rate
+        )
+        return audio_bytes
+
+    def synthesize_with_metadata(
+        self,
+        text: str,
+        voice_name: Optional[str] = None,
+        speaking_rate: Optional[float] = None,
+    ) -> Tuple[bytes, str, str]:
         chosen_voice = voice_name or config.tts_voice_name or "en-US-Journey-F"
         chosen_rate = speaking_rate or config.tts_speaking_rate or 1.0
 
@@ -109,7 +125,7 @@ class GoogleCloudTTSClient(BaseTTSClient):
                 data = response.json()
                 audio_content_b64 = data.get("audioContent")
                 if audio_content_b64:
-                    return base64.b64decode(audio_content_b64)
+                    return base64.b64decode(audio_content_b64), self.provider_name, chosen_voice
 
             err_msg = response.text
             # If GCP rejects API key or credentials are missing
@@ -121,7 +137,8 @@ class GoogleCloudTTSClient(BaseTTSClient):
                 )
                 from .gtts_client import GTTSClient
 
-                return GTTSClient().synthesize(text, voice_name=chosen_voice, speaking_rate=chosen_rate)
+                fallback_bytes = GTTSClient().synthesize(text, voice_name=chosen_voice, speaking_rate=chosen_rate)
+                return fallback_bytes, "gtts", chosen_voice
 
             if "Cloud Text-to-Speech API has not been used" in err_msg or "SERVICE_DISABLED" in err_msg:
                 raise RuntimeError(
@@ -134,6 +151,7 @@ class GoogleCloudTTSClient(BaseTTSClient):
         if self.allow_fallback:
             from .gtts_client import GTTSClient
 
-            return GTTSClient().synthesize(text, voice_name=chosen_voice, speaking_rate=chosen_rate)
+            fallback_bytes = GTTSClient().synthesize(text, voice_name=chosen_voice, speaking_rate=chosen_rate)
+            return fallback_bytes, "gtts", chosen_voice
 
         raise ValueError("No credentials found for Google Cloud TTS.")

@@ -1,4 +1,4 @@
-from typing import List, Optional, Literal
+from typing import List, Optional, Literal, Dict, Any
 from pydantic import BaseModel, Field
 
 BlockType = Literal["paragraph", "code", "callout", "list"]
@@ -24,6 +24,8 @@ class Section(BaseModel):
     covers_objectives: List[str] = Field(default_factory=list, description="Objectives covered in this section")
     # Core linear path (Standard instruction)
     blocks: List[Block] = Field(default_factory=list, description="Ordered blocks of core instructional content")
+    # Optional animated whiteboard payload authored by ALMA JS/Whiteboard compiler
+    whiteboard: Optional[Dict[str, Any]] = Field(default=None, description="Optional ALMA animated whiteboard payload")
     # In-situ diagnostic check to evaluate student mastery of this section
     diagnostic_check: Optional[DiagnosticQuestion] = Field(default=None, description="Formative checkpoint to route learners")
     # Adaptive branch 1: Scaffolded remediation for students who struggle

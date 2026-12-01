@@ -12,10 +12,16 @@ class AudioCacheManager:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
 
     @staticmethod
-    def compute_cache_key(text: str, voice_name: str, speaking_rate: float = 1.0) -> str:
-        """Generate deterministic sha256 hash for speech content and acoustic params."""
+    def compute_cache_key(
+        text: str,
+        voice_name: str,
+        speaking_rate: float = 1.0,
+        provider: str = "default",
+    ) -> str:
+        """Generate deterministic sha256 hash for speech content, provider, and acoustic params."""
         clean_text = text.strip()
-        data = f"{voice_name}::{speaking_rate:.2f}::{clean_text}"
+        prov = (provider or "default").strip().lower()
+        data = f"{prov}::{voice_name}::{speaking_rate:.2f}::{clean_text}"
         return hashlib.sha256(data.encode("utf-8")).hexdigest()
 
     def get_audio_path(self, cache_key: str) -> Optional[Path]:

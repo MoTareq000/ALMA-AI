@@ -103,3 +103,226 @@ def test_audio_streaming_endpoints(tmp_path: Path):
     assert audio_resp.headers["content-type"] == "audio/mpeg"
     assert len(audio_resp.content) > 0
 
+
+def test_separate_core_and_wrapper_caching_o1(tmp_path: Path):
+    """Verify core narration is cached once O(1) across students and only prefix/suffix are synthesized."""
+    from alma_lessons.tts import (
+        synthesize_cached_part,
+        build_slide_audio_bundle,
+        get_cached_slide_audio_bundle,
+    )
+    from alma_lessons.storage.student_repository import StudentProfile
+
+    class SpyTTSClient(FakeTTSClient):
+        provider_name = "spy_tts"
+
+        def __init__(self):
+            super().__init__()
+            self.calls = []
+
+        def synthesize(self, text: str, voice_name=None, speaking_rate=None) -> bytes:
+            self.calls.append(text)
+            return super().synthesize(text, voice_name=voice_name, speaking_rate=speaking_rate)
+
+    cache = AudioCacheManager(cache_dir=tmp_path)
+    spy = SpyTTSClient()
+    core_text = "A for loop repeats a block of code a fixed number of times."
+    seg = Segment(
+        topic_title="Loops",
+        order_in_topic=1,
+        order_in_lesson=1,
+        title="Loops Intro",
+        narration_text=core_text,
+        word_count=13,
+        est_seconds=6.0,
+    )
+
+    # Teacher pre-synthesizes core once
+    core_part = synthesize_cached_part(spy, core_text, voice_name="voice_a", speaking_rate=1.0, cache=cache)
+    assert core_part.cached is False
+    assert len(spy.calls) == 1
+
+    student_a = StudentProfile(
+        student_id="stu_a", first_name="Ahmed", last_name="Ali", email="a@test.edu", student_code="A1", grade_level="Grade 8"
+    )
+    student_b = StudentProfile(
+        student_id="stu_b", first_name="Sara", last_name="Omar", email="s@test.edu", student_code="B1", grade_level="Grade 8"
+    )
+
+    # Student A: core hits cache, only prefix + suffix synthesized
+    spy.calls.clear()
+    bundle_a = build_slide_audio_bundle(
+        tts_client=spy,
+        student=student_a,
+        segment=seg,
+        slide_idx=0,
+        total_slides=2,
+        voice_name="voice_a",
+        speaking_rate=1.0,
+        lesson_title="For Loops",
+        cache=cache,
+    )
+    assert bundle_a.core.cached is True
+    assert core_text not in spy.calls
+    assert len(spy.calls) == 2  # prefix + suffix only
+    assert len(bundle_a.stitched_bytes) > 0
+
+    # Student B: core ALSO hits cache, only Sara's prefix + suffix synthesized
+    spy.calls.clear()
+    bundle_b = build_slide_audio_bundle(
+        tts_client=spy,
+        student=student_b,
+        segment=seg,
+        slide_idx=0,
+        total_slides=2,
+        voice_name="voice_a",
+        speaking_rate=1.0,
+        lesson_title="For Loops",
+        cache=cache,
+    )
+    assert bundle_b.core.cached is True
+    assert bundle_b.core.cache_key == bundle_a.core.cache_key
+    assert core_text not in spy.calls
+    assert len(spy.calls) == 2
+
+    # Second replay for Student A hits cache for all 3 parts (0 TTS calls)
+    cached_replay = get_cached_slide_audio_bundle(
+        student=student_a,
+        segment=seg,
+        slide_idx=0,
+        total_slides=2,
+        voice_name="voice_a",
+        speaking_rate=1.0,
+        provider="spy_tts",
+        lesson_title="For Loops",
+        cache=cache,
+    )
+    assert cached_replay is not None
+    assert cached_replay.newly_synthesized_chars == 0
+
+
+def test_fallback_does_not_poison_primary_cache(tmp_path: Path, monkeypatch):
+    """Verify ElevenLabs fallback caches under 'edge' provider key, never 'elevenlabs'."""
+    from alma_lessons.tts import ElevenLabsTTSClient, EdgeTTSClient, synthesize_cached_part, get_cached_part_if_exists
+
+    cache = AudioCacheManager(cache_dir=tmp_path)
+    monkeypatch.setattr(
+        EdgeTTSClient,
+        "synthesize",
+        lambda self, text, voice_name=None, speaking_rate=None: b"\xff\xfb\x90\x00EDGE_FALLBACK",
+    )
+
+    # Missing API key triggers fallback to Edge
+    el_client = ElevenLabsTTSClient(api_key="", allow_fallback=True)
+    part = synthesize_cached_part(
+        tts_client=el_client,
+        text="Fallback test text.",
+        voice_name="Xb7hH8MSUJpSbSDYk0k2",
+        speaking_rate=1.0,
+        cache=cache,
+    )
+    assert part.provider_used == "edge"
+    assert part.voice_used == "en-US-JennyNeural"
+    assert get_cached_part_if_exists("Fallback test text.", "Xb7hH8MSUJpSbSDYk0k2", 1.0, provider="elevenlabs", cache=cache) is None
+    assert get_cached_part_if_exists("Fallback test text.", "en-US-JennyNeural", 1.0, provider="edge", cache=cache) is not None
+
+
+def test_elevenlabs_passes_clamped_speaking_rate(monkeypatch):
+    """Verify ElevenLabs sends clamped 'speed' in voice_settings."""
+    from alma_lessons.tts import ElevenLabsTTSClient
+
+    captured = {}
+
+    class DummyResp:
+        status_code = 200
+        content = b"\xff\xfb\x90\x00EL_OK"
+        text = ""
+
+    def fake_post(url, json=None, headers=None, timeout=None):
+        captured["payload"] = json
+        return DummyResp()
+
+    monkeypatch.setattr("alma_lessons.tts.elevenlabs_tts.requests.post", fake_post)
+
+    el = ElevenLabsTTSClient(api_key="test_key")
+    audio, prov, _ = el.synthesize_with_metadata("Hello", speaking_rate=1.4)
+    assert audio == b"\xff\xfb\x90\x00EL_OK"
+    assert prov == "elevenlabs"
+    assert captured["payload"]["voice_settings"]["speed"] == 1.2
+
+
+def test_runtime_slide_audio_bundle_endpoint():
+    """Verify /runtime/lessons/{id}/segments/{order}/audio returns 3 separate URLs and reuses O(1) core."""
+    from alma_lessons.storage import student_repository, StudentProfile
+
+    if not student_repository.get_student("stu_bundle_test"):
+        student_repository.create_student(
+            StudentProfile(
+                student_id="stu_bundle_test",
+                first_name="Omar",
+                last_name="Nabil",
+                email="omar@test.edu",
+                student_code="OMAR-01",
+                grade_level="Grade 8",
+            )
+        )
+
+    spec = LessonSpec(
+        subject="CS",
+        topic="Slide Audio Bundle",
+        programming_language="Python",
+        grade_level="Grade 8",
+        learning_objectives=["Test O(1) core reuse"],
+    )
+    content = LessonContent(
+        title="Slide Audio Bundle",
+        programming_language="Python",
+        grade_level="Grade 8",
+        target_duration_minutes=5,
+        introduction=[Block(type="paragraph", text="Intro.")],
+        objectives=["Test O(1) core reuse"],
+        sections=[Section(order=1, title="Core", purpose="Explain", blocks=[Block(type="paragraph", text="Variables store values.")])],
+        conclusion=[Block(type="paragraph", text="End.")],
+    )
+    seg = Segment(
+        topic_title="Core",
+        order_in_topic=1,
+        order_in_lesson=1,
+        title="Core - Part 1",
+        narration_text="Unique core narration for slide audio bundle test.",
+        word_count=8,
+        est_seconds=4.0,
+    )
+    segmentation = LessonSegmentation(
+        lesson_title="Slide Audio Bundle",
+        total_segments=1,
+        est_total_duration_minutes=0.5,
+        topics=[TopicSegmentation(topic_title="Core", order=1, purpose="Explain", segments=[seg])],
+    )
+    session = memory_store.create_lesson(spec=spec, content=content, segmentation=segmentation)
+
+    # 1. Pre-synthesize lesson core segments
+    r_pre = client.post(f"/api/v1/lessons/{session.lesson_id}/synthesize-audio?provider=fake&voice_name=fake_voice")
+    assert r_pre.status_code == 200
+
+    # 2. Request personalized audio bundle for student
+    r_bundle = client.post(
+        f"/api/v1/runtime/lessons/{session.lesson_id}/segments/1/audio",
+        json={
+            "student_id": "stu_bundle_test",
+            "provider": "fake",
+            "voice_name": "fake_voice",
+            "speaking_rate": 1.0,
+            "use_personalized": True,
+        },
+    )
+    assert r_bundle.status_code == 200
+    b_data = r_bundle.json()
+    assert b_data["core_cached"] is True
+    assert b_data["prefix_audio_url"].startswith("/api/v1/audio/")
+    assert b_data["core_audio_url"].startswith("/api/v1/audio/")
+    assert b_data["suffix_audio_url"].startswith("/api/v1/audio/")
+    assert client.get(b_data["prefix_audio_url"]).status_code == 200
+    assert client.get(b_data["core_audio_url"]).status_code == 200
+    assert client.get(b_data["suffix_audio_url"]).status_code == 200
+

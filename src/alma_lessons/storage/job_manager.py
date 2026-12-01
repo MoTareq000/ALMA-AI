@@ -113,15 +113,19 @@ class JobManager:
 
     def get_job(self, job_id: str) -> Optional[JobRecord]:
         job = self._jobs.get(job_id)
-        if not job and self._collection is not None:
+        needs_refresh = (job is None) or (job.status in ("pending", "processing"))
+        if needs_refresh and self._collection is not None:
             try:
-                doc = self._collection.find_one({"job_id": job_id})
+                filt: Dict[str, Any] = {"job_id": job_id}
+                if ObjectId.is_valid(job_id):
+                    filt = {"$or": [{"job_id": job_id}, {"_id": ObjectId(job_id)}]}
+                doc = self._collection.find_one(filt)
                 if not doc and self._legacy_collection is not None:
                     doc = self._legacy_collection.find_one({"job_id": job_id})
                 if doc:
                     clean = {k: (str(v) if isinstance(v, ObjectId) else v) for k, v in doc.items() if k != "_id"}
                     job = JobRecord.model_validate(clean)
-                    self._jobs[job_id] = job
+                    self._jobs[job.job_id] = job
             except Exception:
                 pass
         return job

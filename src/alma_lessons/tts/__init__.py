@@ -8,6 +8,15 @@ from .edge_tts_client import EdgeTTSClient
 from .kokoro_tts import KokoroTTSClient
 from .elevenlabs_tts import ElevenLabsTTSClient
 from .personalizer import build_personalized_script
+from .stitching import (
+    CachedAudioPart,
+    SlideAudioBundle,
+    stitch_mp3_parts,
+    get_cached_part_if_exists,
+    synthesize_cached_part,
+    get_cached_slide_audio_bundle,
+    build_slide_audio_bundle,
+)
 from ..config import config
 
 
@@ -48,5 +57,12 @@ __all__ = [
     "KokoroTTSClient",
     "ElevenLabsTTSClient",
     "build_personalized_script",
+    "CachedAudioPart",
+    "SlideAudioBundle",
+    "stitch_mp3_parts",
+    "get_cached_part_if_exists",
+    "synthesize_cached_part",
+    "get_cached_slide_audio_bundle",
+    "build_slide_audio_bundle",
     "get_tts_client",
 ]

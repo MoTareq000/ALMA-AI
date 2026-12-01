@@ -12,6 +12,8 @@ class GTTSClient(BaseTTSClient):
     Produces real natural speech without requiring GCP credentials or API keys.
     """
 
+    provider_name = "gtts"
+
     def synthesize(
         self,
         text: str,

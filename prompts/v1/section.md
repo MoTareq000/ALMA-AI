@@ -43,19 +43,18 @@ PEDAGOGICAL & ADAPTIVE REQUIREMENTS
    - "concept_tag": Must strictly match one of this section's Key Concepts ({KEY_CONCEPTS}) to maintain a consistent mastery tracking taxonomy.
    - Include a "misconception_map" that explicitly explains WHY each incorrect option is wrong and what misunderstanding it reflects.
 
-3. ADAPTIVE REMEDIATION BRANCH ("remediation_blocks"):
-   - 2 to 3 scaffolded blocks triggered when a student fails the diagnostic check.
-   - Use an alternative visual analogy, a simplified breakdown, or a step-by-step trace table to help struggling learners catch up.
+3. ADAPTIVE BRANCHES ("remediation_blocks" & "extension_blocks"):
+{ADAPTIVE_BRANCH_GUIDANCE}
 
-4. ADAPTIVE EXTENSION BRANCH ("extension_blocks"):
-   - 2 to 3 enrichment blocks for advanced learners who ace the diagnostic check.
-   - Dive deeper into edge cases, language idioms, performance tips, or "what happens if..." challenges.
+4. SECTION SUMMARY ("section_summary"):
+   - Include a concise 2-sentence summary of the key concepts covered in this section to guide continuity into the next section.
 
 Output valid, parseable JSON matching this schema. CRITICAL: Any double quotes inside text or code strings must be properly escaped (e.g. \"quoted text\"). Do NOT include unescaped quotes inside string values.
 {
   "order": {SECTION_ORDER},
   "title": "{SECTION_TITLE}",
   "purpose": "{SECTION_PURPOSE}",
+  "section_summary": "2-sentence summary of concepts taught in this section...",
   "covers_objectives": [{COVERS_OBJECTIVES_JSON}],
   "blocks": [
     {

@@ -9,10 +9,14 @@ Synchronized with ALMA's StudentLessonSession MongoDB schema.
 import uuid
 from pydantic import BaseModel, Field
 from fastapi import APIRouter, HTTPException, Depends
-from ..security import verify_api_key
+from ..security import verify_api_key, rate_limiter
+from ..deps import get_llm_client
 
 from ...storage import memory_store, student_repository, session_repository
 from ...domain import LessonContent
+from ...config import config
+from ...tts import get_tts_client, build_slide_audio_bundle
+from ...classification import ArchetypeClassifier
 from ..schemas import (
     StartLessonSessionRequest,
     StartLessonSessionResponse,
@@ -21,6 +25,8 @@ from ..schemas import (
     CheckpointAnswerResponse,
     AskAlmaRequest,
     AskAlmaResponse,
+    SlideAudioRequest,
+    SlideAudioBundleResponse,
 )
 
 router = APIRouter(
@@ -202,9 +208,9 @@ def answer_checkpoint(lesson_id: str, req: CheckpointAnswerRequest):
     )
 
 
-@router.post("/lessons/{lesson_id}/ask-alma", response_model=AskAlmaResponse)
+@router.post("/lessons/{lesson_id}/ask-alma", response_model=AskAlmaResponse, dependencies=[Depends(rate_limiter)])
 def ask_alma(lesson_id: str, req: AskAlmaRequest):
-    """Student asks a question — ALMA answers and logs dialogue to MongoDB."""
+    """Student asks a question — ALMA answers using the LLM grounded in the current section and logs dialogue."""
     session = memory_store.lessons.get(lesson_id)
     if not session:
         raise HTTPException(status_code=404, detail=f"Lesson '{lesson_id}' not found")
@@ -218,15 +224,40 @@ def ask_alma(lesson_id: str, req: AskAlmaRequest):
         raise HTTPException(status_code=404, detail=f"Student '{req.student_id}' not found")
     name = student.first_name
 
-    # Find a relevant code block from the section
+    # Find a relevant code block and prose context from the section
     ref_code = None
+    prose_context = ""
     if section:
+        prose_parts = []
         for b in section.blocks:
-            if b.type == "code" and b.code:
+            if b.type == "code" and b.code and ref_code is None:
                 ref_code = b.code
-                break
+            elif b.text:
+                prose_parts.append(b.text)
+        prose_context = "\n".join(prose_parts)[:1200]
 
-    spoken_answer = f"Great question, {name}! In {sec_title}, remember that code executes line-by-line in sequential order."
+    # Call configured LLM grounded in section context; fallback gracefully if offline/unconfigured
+    spoken_answer = ""
+    try:
+        llm_client = get_llm_client()
+        tutor_prompt = (
+            f"You are ALMA, a friendly computer science tutor helping {name} ({student.grade_level}).\n"
+            f"Lesson: {curr.content.title} ({curr.content.programming_language})\n"
+            f"Current Section: {sec_title}\n"
+            f"Section Explanation:\n{prose_context}\n"
+            f"Section Code:\n{ref_code or 'None'}\n\n"
+            f"Student Question: {req.question_text}\n\n"
+            f"Answer directly, concisely (2-4 sentences), and encouragingly using only concepts from this lesson."
+        )
+        llm_resp = llm_client.generate(prompt=tutor_prompt, json_mode=False, temperature=0.3, max_tokens=300)
+        spoken_answer = (llm_resp.content or "").strip()
+    except Exception:
+        spoken_answer = ""
+
+    if not spoken_answer:
+        spoken_answer = (
+            f"Great question, {name}! In '{sec_title}', focus on how each instruction updates the program state step by step."
+        )
 
     # Persist dialogue in MongoDB
     session_repository.log_dialogue(
@@ -256,10 +287,66 @@ def complete_lesson(lesson_id: str, req: CompleteLessonSessionRequest):
         raise HTTPException(status_code=404, detail=f"Student '{req.student_id}' not found")
 
     if hasattr(student_repository, "increment_lessons_completed"):
-        student_repository.increment_lessons_completed(req.student_id)
+        try:
+            student_repository.increment_lessons_completed(req.student_id, lesson_id=lesson_id)
+        except TypeError:
+            student_repository.increment_lessons_completed(req.student_id)
 
     return {
         "status": "completed",
         "session_id": req.session_id,
         "completed_at": record.completed_at
     }
+
+
+@router.post("/lessons/{lesson_id}/segments/{segment_order}/audio", response_model=SlideAudioBundleResponse)
+def get_slide_audio_bundle(lesson_id: str, segment_order: int, req: SlideAudioRequest):
+    """Return separate [prefix, core (O(1) cached), suffix] audio URLs for sequential client playback."""
+    session = memory_store.lessons.get(lesson_id)
+    if not session:
+        raise HTTPException(status_code=404, detail=f"Lesson '{lesson_id}' not found")
+
+    curr = session.current_version
+    if not curr or not curr.segmentation or not curr.segmentation.topics:
+        raise HTTPException(status_code=400, detail="Lesson has no segmented topics")
+
+    all_slides = [s for t in curr.segmentation.topics for s in t.segments]
+    slide_idx = next((i for i, s in enumerate(all_slides) if s.order_in_lesson == segment_order), None)
+    if slide_idx is None:
+        raise HTTPException(status_code=404, detail=f"Segment #{segment_order} not found")
+
+    student = student_repository.get_student(req.student_id)
+    if not student:
+        raise HTTPException(status_code=404, detail=f"Student '{req.student_id}' not found")
+
+    tts_client = get_tts_client(provider=req.provider)
+    voice_name = tts_client.resolve_voice(req.voice_name or config.tts_voice_name)
+    archetype = ArchetypeClassifier.classify(student)
+
+    bundle = build_slide_audio_bundle(
+        tts_client=tts_client,
+        student=student,
+        segment=all_slides[slide_idx],
+        slide_idx=slide_idx,
+        total_slides=len(all_slides),
+        voice_name=voice_name,
+        speaking_rate=req.speaking_rate,
+        lesson_title=curr.content.title,
+        archetype=archetype,
+        use_personalized=req.use_personalized,
+    )
+
+    return SlideAudioBundleResponse(
+        segment_order=segment_order,
+        core_text=bundle.core.text,
+        core_audio_url=bundle.core.audio_url,
+        core_cached=bundle.core.cached,
+        core_provider=bundle.core.provider_used,
+        prefix_text=bundle.prefix.text if bundle.prefix else None,
+        prefix_audio_url=bundle.prefix.audio_url if bundle.prefix else None,
+        prefix_cached=bundle.prefix.cached if bundle.prefix else True,
+        suffix_text=bundle.suffix.text if bundle.suffix else None,
+        suffix_audio_url=bundle.suffix.audio_url if bundle.suffix else None,
+        suffix_cached=bundle.suffix.cached if bundle.suffix else True,
+        newly_synthesized_chars=bundle.newly_synthesized_chars,
+    )

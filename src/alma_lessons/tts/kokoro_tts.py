@@ -1,5 +1,5 @@
 import os
-from typing import Optional
+from typing import Optional, Tuple
 import structlog
 from huggingface_hub import InferenceClient
 from huggingface_hub.errors import HfHubHTTPError
@@ -15,10 +15,16 @@ class KokoroTTSClient(BaseTTSClient):
     it seamlessly falls back to the high-definition Edge Neural TTS engine so learning is never interrupted.
     """
 
-    def __init__(self, api_key: Optional[str] = None):
-        self.api_key = api_key or config.hf_token or os.environ.get("HF_TOKEN", "")
+    provider_name = "kokoro"
+
+    def __init__(self, api_key: Optional[str] = None, allow_fallback: bool = True):
+        if api_key is not None:
+            self.api_key = api_key
+        else:
+            self.api_key = config.hf_token or os.environ.get("HF_TOKEN", "")
         self.model_id = "hexgrad/Kokoro-82M"
         self.provider = "fal-ai"
+        self.allow_fallback = allow_fallback
 
     def synthesize(
         self,
@@ -26,6 +32,17 @@ class KokoroTTSClient(BaseTTSClient):
         voice_name: Optional[str] = None,
         speaking_rate: Optional[float] = None,
     ) -> bytes:
+        audio_bytes, _, _ = self.synthesize_with_metadata(
+            text=text, voice_name=voice_name, speaking_rate=speaking_rate
+        )
+        return audio_bytes
+
+    def synthesize_with_metadata(
+        self,
+        text: str,
+        voice_name: Optional[str] = None,
+        speaking_rate: Optional[float] = None,
+    ) -> Tuple[bytes, str, str]:
         logger.info(
             "kokoro_tts_synthesis_requested",
             model=self.model_id,
@@ -42,33 +59,26 @@ class KokoroTTSClient(BaseTTSClient):
                 text.strip(),
                 model=self.model_id,
             )
-            return audio_bytes
+            return audio_bytes, self.provider_name, (voice_name or self.model_id)
 
-        except HfHubHTTPError as e:
-            if "402" in str(e) or "Payment Required" in str(e):
+        except Exception as e:
+            if isinstance(e, HfHubHTTPError) and ("402" in str(e) or "Payment Required" in str(e)):
                 logger.warning(
                     "kokoro_hf_payment_required_fallback",
                     detail="Hugging Face 'fal-ai' provider requires pre-paid credits on your HF account. Seamlessly falling back to Edge Neural voice.",
                 )
             else:
-                logger.warning("kokoro_hf_inference_error", error=str(e))
+                logger.warning("kokoro_tts_error", error=str(e))
 
-            # Seamless fallback to Edge Neural Voice (100% Free, Studio Quality)
+            if not self.allow_fallback:
+                raise
+
             from .edge_tts_client import EdgeTTSClient
 
-            fallback_client = EdgeTTSClient()
-            return fallback_client.synthesize(
+            fallback_voice = "en-US-JennyNeural"
+            fallback_bytes = EdgeTTSClient().synthesize(
                 text=text,
-                voice_name="en-US-JennyNeural",
+                voice_name=fallback_voice,
                 speaking_rate=speaking_rate,
             )
-
-        except Exception as e:
-            logger.warning("kokoro_unexpected_error_falling_back", error=str(e))
-            from .edge_tts_client import EdgeTTSClient
-
-            return EdgeTTSClient().synthesize(
-                text=text,
-                voice_name="en-US-JennyNeural",
-                speaking_rate=speaking_rate,
-            )
+            return fallback_bytes, "edge", fallback_voice

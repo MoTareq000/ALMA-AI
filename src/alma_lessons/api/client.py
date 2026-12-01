@@ -114,6 +114,25 @@ class AlmaApiClient:
         r.raise_for_status()
         return r.json()
 
+    def synthesize_lesson_audio(
+        self,
+        lesson_id: str,
+        provider: Optional[str] = None,
+        voice_name: Optional[str] = None,
+        speaking_rate: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Trigger server-side synthesis & caching of all frozen core segments for a lesson."""
+        params: Dict[str, Any] = {}
+        if provider:
+            params["provider"] = provider
+        if voice_name:
+            params["voice_name"] = voice_name
+        if speaking_rate is not None:
+            params["speaking_rate"] = speaking_rate
+        r = requests.post(f"{self.base_url}/lessons/{lesson_id}/synthesize-audio", params=params, timeout=60)
+        r.raise_for_status()
+        return r.json()
+
     # --- Student Runtime Methods ---
     def get_student(self, student_id: str = "student_mohamad_001") -> Dict[str, Any]:
         """Get student profile."""

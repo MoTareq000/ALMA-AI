@@ -54,32 +54,36 @@ class ArchetypeClassifier:
 
     @staticmethod
     def classify(student: StudentProfile, override_archetype: Optional[str] = None) -> str:
-        """Determine student archetype based on mastery metrics, error patterns, and preferences."""
+        """Determine student archetype dynamically using mastery metrics, error patterns, and preferences."""
         if override_archetype and override_archetype in ARCHETYPES_INFO:
             return override_archetype
 
-        # 1. Check explicit preference or saved archetype
-        if student.archetype and student.archetype in ARCHETYPES_INFO and student.archetype != "foundational":
-            return student.archetype
-
-        # 2. Analyze mastery metrics
+        # 1. Analyze real mastery metrics (only concepts with actual errors count as struggles)
         total_tested = sum(c.times_tested for c in student.struggling_concepts)
         total_correct = sum(c.times_correct for c in student.struggling_concepts)
         total_wrong = sum(c.times_wrong for c in student.struggling_concepts)
 
         accuracy_rate = (total_correct / max(total_tested, 1)) if total_tested > 0 else 0.5
-        struggles_count = len(student.struggling_concepts)
+        active_struggles = [
+            c for c in student.struggling_concepts
+            if c.times_wrong > 0 and (c.times_wrong >= 2 or c.times_wrong >= c.times_correct)
+        ]
+        struggles_count = len(active_struggles)
         streak = student.current_streak
 
-        # High struggle, errors, or low accuracy -> Foundational
+        # 2. High struggle, errors, or low accuracy -> always route/demote to Foundational
         if struggles_count >= 2 or total_wrong >= 3 or (total_tested >= 3 and accuracy_rate < 0.60):
             return "foundational"
 
-        # Strong streak and high accuracy -> Fast Learner
+        # 3. Respect explicit saved non-foundational archetype when student is not struggling
+        if student.archetype and student.archetype in ARCHETYPES_INFO and student.archetype != "foundational":
+            return student.archetype
+
+        # 4. Strong streak and high accuracy -> Fast Learner
         if streak >= 3 and accuracy_rate >= 0.80 and struggles_count <= 1:
             return "fast_learner"
 
-        # Student preferences heuristic
+        # 5. Student preferences heuristic
         pref_tone = student.preferences.tone.lower()
         pref_pacing = student.preferences.pacing.lower()
 

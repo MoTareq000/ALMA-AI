@@ -35,6 +35,18 @@ class LessonGenerationPipeline:
         words_per_min = config.default_words_per_minute or 140
         total_target_words = target_mins * words_per_min
 
+        section_count_guidance = (
+            "1 compact, self-contained instructional section"
+            if is_test_mode
+            else "4 to 6 logical, comprehensive instructional sections"
+        )
+        section_word_guidance = "200 to 300 words" if is_test_mode else "350 to 450 words"
+        test_mode_guidance = (
+            "QUICK TEST MODE ACTIVE: Return ONLY 1 focused section covering the first learning objective. "
+            if is_test_mode
+            else ""
+        )
+
         system_prompt = self._get_system_prompt(spec)
         outline_prompt = prompt_manager.render("outline.md", {
             "subject": spec.subject,
@@ -44,6 +56,9 @@ class LessonGenerationPipeline:
             "desired_depth": "basic" if is_test_mode else spec.desired_depth,
             "target_duration_minutes": target_mins,
             "total_target_words": total_target_words,
+            "section_count_guidance": section_count_guidance,
+            "section_word_guidance": section_word_guidance,
+            "test_mode_guidance": test_mode_guidance,
             "learning_objectives": spec.learning_objectives[:1] if is_test_mode else spec.learning_objectives,
             "prerequisites": ", ".join(spec.prerequisites) if spec.prerequisites else "None",
             "curriculum_references": ", ".join(spec.curriculum_references) if spec.curriculum_references else "Standard curriculum",
@@ -79,40 +94,40 @@ class LessonGenerationPipeline:
             except Exception:
                 if attempt == attempts - 1:
                     # Fallback default outline if model failed schema
-                    per_sec_words = total_target_words // 3
+                    fallback_sections = [
+                        OutlineSection(
+                            order=1,
+                            title=f"Motivation and Mental Model: {spec.topic}",
+                            purpose="Build foundational understanding and mental model",
+                            covers_objectives=spec.learning_objectives[:1],
+                            key_concepts=["fundamentals", "syntax", "why it matters"],
+                            needs_code_example=True,
+                            target_words=total_target_words if is_test_mode else total_target_words // 3,
+                        ),
+                        OutlineSection(
+                            order=2,
+                            title=f"Core Mechanics and Syntax in {spec.programming_language}",
+                            purpose="Step-by-step syntax, execution flow, and variable tracing",
+                            covers_objectives=spec.learning_objectives,
+                            key_concepts=["implementation", "control flow"],
+                            needs_code_example=True,
+                            target_words=total_target_words // 3,
+                        ),
+                        OutlineSection(
+                            order=3,
+                            title="Practical Applications, Edge Cases, and Common Pitfalls",
+                            purpose="Deep dive with hands-on coding demonstrations and debugging",
+                            covers_objectives=spec.learning_objectives,
+                            key_concepts=["patterns", "debugging", "best practices"],
+                            needs_code_example=True,
+                            target_words=total_target_words // 3,
+                        ),
+                    ]
                     return Outline(
                         title=f"Comprehensive Guide to {spec.topic} in {spec.programming_language}",
                         target_duration_minutes=target_mins,
                         total_target_words=total_target_words,
-                        sections=[
-                            OutlineSection(
-                                order=1,
-                                title=f"Motivation and Mental Model: {spec.topic}",
-                                purpose="Build foundational understanding and mental model",
-                                covers_objectives=spec.learning_objectives[:1],
-                                key_concepts=["fundamentals", "syntax", "why it matters"],
-                                needs_code_example=True,
-                                target_words=per_sec_words,
-                            ),
-                            OutlineSection(
-                                order=2,
-                                title=f"Core Mechanics and Syntax in {spec.programming_language}",
-                                purpose="Step-by-step syntax, execution flow, and variable tracing",
-                                covers_objectives=spec.learning_objectives,
-                                key_concepts=["implementation", "control flow"],
-                                needs_code_example=True,
-                                target_words=per_sec_words,
-                            ),
-                            OutlineSection(
-                                order=3,
-                                title="Practical Applications, Edge Cases, and Common Pitfalls",
-                                purpose="Deep dive with hands-on coding demonstrations and debugging",
-                                covers_objectives=spec.learning_objectives,
-                                key_concepts=["patterns", "debugging", "best practices"],
-                                needs_code_example=True,
-                                target_words=per_sec_words,
-                            )
-                        ]
+                        sections=fallback_sections[:1] if is_test_mode else fallback_sections,
                     )
 
     def generate_running_bridge(
@@ -155,9 +170,19 @@ class LessonGenerationPipeline:
         system_prompt = self._get_system_prompt(spec)
         full_outline_text = "\n".join(f"{s.order}. {s.title} ({s.purpose})" for s in outline.sections)
 
-        target_mins = spec.target_duration_minutes or 15
+        is_test_mode = getattr(spec, "test_mode", False)
+        target_mins = 3 if is_test_mode else (spec.target_duration_minutes or 15)
         total_target_words = target_mins * (config.default_words_per_minute or 140)
         per_sec_target = outline_sec.target_words or (total_target_words // max(len(outline.sections), 1))
+
+        adaptive_branch_guidance = (
+            "   - TEST MODE ACTIVE: Return empty arrays [] for both \"remediation_blocks\" and \"extension_blocks\" to conserve tokens."
+            if is_test_mode
+            else (
+                "   - \"remediation_blocks\": 2 to 3 scaffolded blocks (simplified analogy or trace) for learners who miss the diagnostic check.\n"
+                "   - \"extension_blocks\": 2 to 3 enrichment blocks (edge cases, idioms, optimization) for advanced learners."
+            )
+        )
 
         prompt = prompt_manager.render("section.md", {
             "lesson_title": outline.title,
@@ -175,6 +200,7 @@ class LessonGenerationPipeline:
             "key_concepts": ", ".join(outline_sec.key_concepts),
             "needs_code_example": "Yes, include at least one clear runnable code example." if outline_sec.needs_code_example else "Optional",
             "teacher_feedback": teacher_feedback or "None - first generation pass",
+            "adaptive_branch_guidance": adaptive_branch_guidance,
         })
 
         response = self.client.generate(
@@ -185,6 +211,7 @@ class LessonGenerationPipeline:
         )
 
         data = response.parsed_json or {}
+        self._last_section_summary = str(data.get("section_summary") or "").strip()
         blocks_data = data.get("blocks", [])
         parsed_blocks = []
         for b in blocks_data:
@@ -437,6 +464,8 @@ class LessonGenerationPipeline:
 
         outline = self.generate_outline(spec)
 
+        is_test_mode = getattr(spec, "test_mode", False)
+
         sections: List[Section] = []
         accumulated_concepts: List[str] = []
         running_summary = ""
@@ -459,28 +488,28 @@ class LessonGenerationPipeline:
             # Update accumulated concepts
             accumulated_concepts.extend(outline_sec.key_concepts)
 
-            # Produce narrative bridge if there is a next section
+            # Build continuity summary directly from section_summary (eliminates extra bridge LLM calls)
             if i + 1 < total_sections:
-                next_sec = outline.sections[i + 1]
-                snippet = " ".join([b.text for b in sec.blocks if b.text])
-                bridge_data = self.generate_running_bridge(
-                    spec=spec,
-                    prev_summary=running_summary,
-                    section_title=sec.title,
-                    key_concepts=accumulated_concepts,
-                    section_snippet=snippet,
-                    next_title=next_sec.title,
-                )
-                narrative = bridge_data.get("narrative_bridge", "")
+                sec_summary = getattr(self, "_last_section_summary", "")
+                if not sec_summary:
+                    first_prose = next((b.text for b in sec.blocks if b.text), "")
+                    sec_summary = f"Covered {sec.title}: {first_prose[:220]}"
                 running_summary = (
                     f"Mastered concepts: {', '.join(set(accumulated_concepts))}.\n"
-                    f"Bridge transition: {narrative}"
+                    f"Previous section summary: {sec_summary}"
                 )
 
-        if progress_callback:
-            progress_callback("Synthesizing engaging Introduction and Conclusion...", 0.75)
-
-        intro_blocks, conclusion_blocks = self.generate_intro_conclusion(spec, outline, sections)
+        if is_test_mode:
+            intro_blocks = [
+                Block(type="paragraph", text=f"Welcome to this quick lesson on {spec.topic} in {spec.programming_language}!")
+            ]
+            conclusion_blocks = [
+                Block(type="paragraph", text=f"Great work! You now have the core foundation for {spec.topic}.")
+            ]
+        else:
+            if progress_callback:
+                progress_callback("Synthesizing engaging Introduction and Conclusion...", 0.75)
+            intro_blocks, conclusion_blocks = self.generate_intro_conclusion(spec, outline, sections)
 
         # Selective generation based on teacher/test preferences
         allow_puzzles = getattr(spec, "generate_puzzles", True)
@@ -501,9 +530,9 @@ class LessonGenerationPipeline:
             title=outline.title,
             programming_language=spec.programming_language,
             grade_level=spec.grade_level,
-            target_duration_minutes=spec.target_duration_minutes or 15,
+            target_duration_minutes=3 if is_test_mode else (spec.target_duration_minutes or 15),
             introduction=intro_blocks,
-            objectives=spec.learning_objectives,
+            objectives=spec.learning_objectives[:1] if is_test_mode else spec.learning_objectives,
             sections=sections,
             conclusion=conclusion_blocks,
             puzzles=puzzles,
