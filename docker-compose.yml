@@ -13,9 +13,12 @@ services:
       - REQUIRE_MONGODB=true
       - USE_MONGODB=true
       - MONGODB_URI=mongodb://mongo:27017
-      - MONGODB_DB_NAME=alma_lessons
+      - MONGODB_DB_NAME=ALMA
+      - AUDIO_CACHE_DIR=/app/data/audio
       - JOB_BACKEND=rq
       - REDIS_URL=redis://redis:6379/0
+    volumes:
+      - audio_cache:/app/data/audio
     depends_on:
       mongo:
         condition: service_healthy
@@ -41,9 +44,12 @@ services:
       - REQUIRE_MONGODB=true
       - USE_MONGODB=true
       - MONGODB_URI=mongodb://mongo:27017
-      - MONGODB_DB_NAME=alma_lessons
+      - MONGODB_DB_NAME=ALMA
+      - AUDIO_CACHE_DIR=/app/data/audio
       - JOB_BACKEND=rq
       - REDIS_URL=redis://redis:6379/0
+    volumes:
+      - audio_cache:/app/data/audio
     depends_on:
       mongo:
         condition: service_healthy
@@ -92,7 +98,7 @@ services:
       - REQUIRE_MONGODB=true
       - USE_MONGODB=true
       - MONGODB_URI=mongodb://mongo:27017
-      - MONGODB_DB_NAME=alma_lessons
+      - MONGODB_DB_NAME=ALMA
     depends_on:
       api:
         condition: service_healthy
@@ -110,9 +116,12 @@ services:
       - REQUIRE_MONGODB=true
       - USE_MONGODB=true
       - MONGODB_URI=mongodb://mongo:27017
-      - MONGODB_DB_NAME=alma_lessons
+      - MONGODB_DB_NAME=ALMA
+      - AUDIO_CACHE_DIR=/app/data/audio
       - JOB_BACKEND=rq
       - REDIS_URL=redis://redis:6379/0
+    volumes:
+      - audio_cache:/app/data/audio
     depends_on:
       mongo:
         condition: service_healthy
@@ -121,4 +130,5 @@ services:
 
 volumes:
   mongo_data:
+  audio_cache:
 

@@ -50,6 +50,79 @@ class LessonCreateRequest(BaseModel):
     }
 
 
+class FlatLessonGenerationRequest(BaseModel):
+    """Flat request payload matching ALMA frontend / Postman POST /lesson-generations."""
+    topic: str = Field(..., min_length=2, max_length=200)
+    subject: str = Field(default="Computer Science")
+    programming_language: str = Field(default="Python")
+    grade_level: str = Field(default="Grade 8")
+    desired_depth: Optional[str] = Field(default="standard")
+    target_duration_minutes: Optional[int] = Field(default=15)
+    duration: Optional[int] = Field(default=None)
+    objectives: List[str] = Field(default_factory=list)
+    learning_objectives: Optional[List[str]] = Field(default=None)
+    prerequisites: Optional[Union[str, List[str]]] = Field(default=None)
+    curriculum_standard: Optional[str] = Field(default=None)
+    scope_constraints: Optional[str] = Field(default=None)
+    special_instructions: Optional[str] = Field(default=None)
+    reference_notes: Optional[str] = Field(default=None)
+    course_id: Optional[str] = Field(default=None)
+    module_id: Optional[str] = Field(default=None)
+    requested_by: Optional[str] = Field(default=None)
+    provider: Optional[str] = Field(default="gemini")
+    model: Optional[str] = Field(default=None)
+    test_mode: bool = Field(default=False)
+    max_slides: Optional[int] = Field(default=None)
+    whiteboard_generation: Optional[Dict[str, Any]] = Field(default=None)
+
+    def to_lesson_create_request(self) -> LessonCreateRequest:
+        raw_objs = self.objectives or self.learning_objectives or [f"Understand {self.topic}"]
+        depth_raw = (self.desired_depth or "standard").strip().lower()
+        if depth_raw in ("introductory", "basic"):
+            depth = "basic"
+        elif depth_raw in ("comprehensive", "advanced", "deep"):
+            depth = "deep"
+        else:
+            depth = "standard"
+
+        if isinstance(self.prerequisites, list):
+            prereqs = [p.strip() for p in self.prerequisites if p and p.strip()]
+        elif isinstance(self.prerequisites, str):
+            prereqs = [p.strip() for p in self.prerequisites.replace("\n", ",").split(",") if p.strip()]
+        else:
+            prereqs = []
+
+        curriculum_refs = [self.curriculum_standard.strip()] if self.curriculum_standard and self.curriculum_standard.strip() else []
+        instructions_parts = [p.strip() for p in (self.special_instructions, self.reference_notes) if p and p.strip()]
+
+        spec = LessonSpec(
+            subject=self.subject,
+            topic=self.topic.strip(),
+            programming_language=self.programming_language,
+            grade_level=self.grade_level,
+            learning_objectives=raw_objs,
+            desired_depth=depth,
+            prerequisites=prereqs,
+            curriculum_references=curriculum_refs,
+            curriculum_scope_notes=self.scope_constraints.strip() if self.scope_constraints and self.scope_constraints.strip() else None,
+            additional_instructions="\n\n".join(instructions_parts) if instructions_parts else None,
+            target_duration_minutes=self.target_duration_minutes or self.duration or 15,
+            test_mode=self.test_mode,
+            max_slides=self.max_slides,
+            course_id=self.course_id,
+            module_id=self.module_id,
+            created_by=self.requested_by,
+        )
+        return LessonCreateRequest(
+            spec=spec,
+            provider=self.provider or "gemini",
+            model=self.model,
+            course_id=self.course_id,
+            module_id=self.module_id,
+            created_by=self.requested_by,
+        )
+
+
 class LessonSummaryResponse(BaseModel):
     """Lightweight lesson card for dashboard listing."""
     lesson_id: str

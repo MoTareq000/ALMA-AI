@@ -38,9 +38,15 @@ class PipelineConfig(BaseSettings):
     require_mongodb: bool = Field(default=False, alias="REQUIRE_MONGODB")
 
     # Security & Guardrails
-    allowed_origins: str = Field(default="http://localhost:3000,http://localhost:5000", alias="ALLOWED_ORIGINS")
+    allowed_origins: str = Field(
+        default="http://localhost:3000,http://127.0.0.1:3000,http://localhost:5000,https://alma-academy.tech,https://www.alma-academy.tech,https://api.alma-academy.tech",
+        alias="ALLOWED_ORIGINS",
+    )
     alma_api_keys: str = Field(default="", alias="ALMA_API_KEYS")
     alma_auth_disabled: bool = Field(default=True, alias="ALMA_AUTH_DISABLED")
+    jwt_secret: str = Field(default="", alias="JWT_SECRET")
+    jwt_issuer: str = Field(default="alma-api", alias="JWT_ISSUER")
+    jwt_audience: str = Field(default="alma-web", alias="JWT_AUDIENCE")
     max_upload_mb: int = Field(default=10, alias="MAX_UPLOAD_MB")
     rate_limit_per_hour: int = Field(default=10, alias="RATE_LIMIT_PER_HOUR")
     max_active_generations: int = Field(default=5, alias="MAX_ACTIVE_GENERATIONS")

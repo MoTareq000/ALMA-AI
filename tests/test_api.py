@@ -274,6 +274,109 @@ def test_curriculum_upload_security():
         config.max_upload_mb = orig_mb
 
 
+def test_jwt_bearer_auth_enforcement():
+    import jwt
+    from alma_lessons.config import config
+
+    orig_disabled = config.alma_auth_disabled
+    orig_secret = config.jwt_secret
+    orig_issuer = config.jwt_issuer
+    orig_audience = config.jwt_audience
+    try:
+        config.alma_auth_disabled = False
+        config.jwt_secret = "shared-node-jwt-secret-for-tests"
+        config.jwt_issuer = "alma-api"
+        config.jwt_audience = "alma-web"
+
+        valid_token = jwt.encode(
+            {
+                "id": "507f1f77bcf86cd799439011",
+                "role": "teacher",
+                "tokenType": "access",
+                "iss": "alma-api",
+                "aud": "alma-web",
+            },
+            config.jwt_secret,
+            algorithm="HS256",
+        )
+        resp = client.get("/api/v1/lessons", headers={"Authorization": f"Bearer {valid_token}"})
+        assert resp.status_code == 200
+
+        # Refresh token must be rejected as an access token
+        refresh_token = jwt.encode(
+            {
+                "id": "507f1f77bcf86cd799439011",
+                "role": "teacher",
+                "tokenType": "refresh",
+                "iss": "alma-api",
+                "aud": "alma-web",
+            },
+            config.jwt_secret,
+            algorithm="HS256",
+        )
+        resp = client.get("/api/v1/lessons", headers={"Authorization": f"Bearer {refresh_token}"})
+        assert resp.status_code == 401
+
+        # Wrong secret must be rejected
+        bad_sig = jwt.encode(
+            {
+                "id": "507f1f77bcf86cd799439011",
+                "role": "teacher",
+                "tokenType": "access",
+                "iss": "alma-api",
+                "aud": "alma-web",
+            },
+            "wrong-secret",
+            algorithm="HS256",
+        )
+        resp = client.get("/api/v1/lessons", headers={"Authorization": f"Bearer {bad_sig}"})
+        assert resp.status_code == 401
+    finally:
+        config.alma_auth_disabled = orig_disabled
+        config.jwt_secret = orig_secret
+        config.jwt_issuer = orig_issuer
+        config.jwt_audience = orig_audience
+
+
+def test_flat_lesson_generations_endpoint(monkeypatch):
+    captured = {}
+
+    def fake_enqueue(job_id, req_dict, background_tasks=None):
+        captured["job_id"] = job_id
+        captured["req_dict"] = req_dict
+
+    monkeypatch.setattr("alma_lessons.worker.enqueue_generation_job", fake_enqueue)
+
+    payload = {
+        "topic": "Binary Search Algorithm",
+        "programming_language": "Python",
+        "grade_level": "Grade 9",
+        "desired_depth": "comprehensive",
+        "target_duration_minutes": 15,
+        "objectives": ["Understand divide and conquer", "Trace binary search"],
+        "prerequisites": "Lists, Loops",
+        "curriculum_standard": "CSTA 2-AP-12",
+        "scope_constraints": "Iterative only",
+        "special_instructions": "Use sorted array example",
+        "provider": "fake",
+    }
+    resp = client.post("/api/v1/lesson-generations", json=payload)
+    assert resp.status_code == 202
+    body = resp.json()
+    assert body["success"] is True
+    assert body["data"]["job_id"] == body["job_id"]
+    assert captured["job_id"] == body["job_id"]
+    assert captured["req_dict"]["spec"]["desired_depth"] == "deep"
+    assert captured["req_dict"]["spec"]["prerequisites"] == ["Lists", "Loops"]
+
+    poll_resp = client.get(f"/api/v1/lesson-generations/job/{body['job_id']}")
+    assert poll_resp.status_code == 200
+    poll_body = poll_resp.json()
+    assert poll_body["success"] is True
+    assert poll_body["data"]["job_id"] == body["job_id"]
+    assert poll_body["job_id"] == body["job_id"]
+
+
 if __name__ == "__main__":
     print("Running test_health_endpoint...")
     test_health_endpoint()

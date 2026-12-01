@@ -10,8 +10,9 @@ import time
 import logging
 from typing import Optional, Dict, List
 from collections import defaultdict
+import jwt
 from fastapi import Request, HTTPException, Security, Depends
-from fastapi.security import APIKeyHeader
+from fastapi.security import APIKeyHeader, HTTPBearer, HTTPAuthorizationCredentials
 
 from ..config import config
 from ..storage import job_manager
@@ -19,26 +20,66 @@ from ..storage import job_manager
 logger = logging.getLogger(__name__)
 
 API_KEY_HEADER = APIKeyHeader(name="X-API-Key", auto_error=False)
+BEARER_SCHEME = HTTPBearer(auto_error=False)
+ALLOWED_JWT_ROLES = {"student", "teacher", "parent", "admin"}
 
 # Track warned state so we don't spam logs on every request
 _auth_warning_logged = False
 
 
-def verify_api_key(api_key: Optional[str] = Security(API_KEY_HEADER)) -> Optional[str]:
-    """Validate X-API-Key header against configured ALMA_API_KEYS.
+def verify_jwt_bearer(token: str) -> str:
+    """Verify an HS256 JWT access token issued by the ALMA Node.js auth backend."""
+    if not config.jwt_secret:
+        raise HTTPException(
+            status_code=401,
+            detail="JWT authentication is not configured on this server (missing JWT_SECRET).",
+        )
+    try:
+        decoded = jwt.decode(
+            token,
+            config.jwt_secret,
+            algorithms=["HS256"],
+            issuer=config.jwt_issuer,
+            audience=config.jwt_audience,
+        )
+    except jwt.PyJWTError:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired Bearer token.",
+        )
+
+    role = decoded.get("role")
+    if decoded.get("tokenType") != "access" or role not in ALLOWED_JWT_ROLES:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid Bearer token claims.",
+        )
+
+    user_id = str(decoded.get("id") or decoded.get("sub") or "user")
+    return f"{role}:{user_id}"
+
+
+def verify_api_key(
+    api_key: Optional[str] = Security(API_KEY_HEADER),
+    bearer: Optional[HTTPAuthorizationCredentials] = Security(BEARER_SCHEME),
+) -> Optional[str]:
+    """Authenticate via ALMA JWT Bearer token or X-API-Key header.
     If ALMA_AUTH_DISABLED=true, allows requests through with a warning.
     """
     global _auth_warning_logged
     if config.alma_auth_disabled:
         if not _auth_warning_logged:
-            logger.warning("ALMA_AUTH_DISABLED=true is set: API key authentication is DISABLED for development.")
+            logger.warning("ALMA_AUTH_DISABLED=true is set: API authentication is DISABLED for development.")
             _auth_warning_logged = True
         return "dev-user"
+
+    if bearer and bearer.credentials:
+        return verify_jwt_bearer(bearer.credentials)
 
     if not api_key:
         raise HTTPException(
             status_code=401,
-            detail="Missing API Key. Include 'X-API-Key' header in your request."
+            detail="Missing authentication. Include 'Authorization: Bearer <token>' or 'X-API-Key' header."
         )
 
     valid_keys = [k.strip() for k in config.alma_api_keys.split(",") if k.strip()]
