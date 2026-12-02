@@ -17,3 +17,6 @@ pypdf==6.7.3
 python-multipart==0.0.9
 json-repair==0.64.0
 PyJWT==2.11.0
+gTTS==2.5.4
+edge-tts==7.3.1
+huggingface-hub==1.4.1
