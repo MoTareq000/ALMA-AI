@@ -289,3 +289,50 @@ class SlideAudioBundleResponse(BaseModel):
     suffix_audio_url: Optional[str] = None
     suffix_cached: bool = True
     newly_synthesized_chars: int = 0
+
+
+# ── Gemini Live Interrupt (Option 1: Ephemeral Token) ─────────────────
+
+class LiveInterruptStartRequest(BaseModel):
+    session_id: Optional[str] = None
+    student_id: str = Field(description="Unique student ID")
+    current_segment_order: int = Field(default=1, ge=1)
+    current_section_order: Optional[int] = Field(default=None, ge=1)
+    paused_at_seconds: Optional[float] = Field(default=None, ge=0.0)
+    voice_name: Optional[str] = None
+    initial_question_hint: Optional[str] = None
+
+
+class LiveInterruptStartResponse(BaseModel):
+    interrupt_id: str
+    ephemeral_token: str
+    ws_url: str
+    model: str
+    api_version: str
+    voice_name: str
+    expires_at: str
+    new_session_expires_at: str
+    memory_summary: Dict[str, Any]
+    client_setup_payload: Dict[str, Any]
+
+
+class LiveInterruptTurn(BaseModel):
+    student_text: str = Field(default="")
+    alma_text: str = Field(default="")
+
+
+class LiveInterruptEndRequest(BaseModel):
+    session_id: str
+    student_id: str = Field(description="Unique student ID")
+    current_segment_order: int = Field(default=1, ge=1)
+    current_section_order: Optional[int] = Field(default=None, ge=1)
+    interrupt_id: Optional[str] = None
+    turns: List[LiveInterruptTurn] = Field(default_factory=list)
+    duration_seconds: Optional[float] = Field(default=None, ge=0.0)
+
+
+class LiveInterruptEndResponse(BaseModel):
+    status: str = "saved"
+    session_id: str
+    turns_saved: int
+    total_dialogue_logs: int

@@ -17,6 +17,11 @@ from ...domain import LessonContent
 from ...config import config
 from ...tts import get_tts_client, build_slide_audio_bundle
 from ...classification import ArchetypeClassifier
+from ...runtime import (
+    build_live_shared_memory_prompt,
+    mint_gemini_live_ephemeral_token,
+    resolve_section_order_for_segment,
+)
 from ..schemas import (
     StartLessonSessionRequest,
     StartLessonSessionResponse,
@@ -27,6 +32,10 @@ from ..schemas import (
     AskAlmaResponse,
     SlideAudioRequest,
     SlideAudioBundleResponse,
+    LiveInterruptStartRequest,
+    LiveInterruptStartResponse,
+    LiveInterruptEndRequest,
+    LiveInterruptEndResponse,
 )
 
 router = APIRouter(
@@ -349,4 +358,112 @@ def get_slide_audio_bundle(lesson_id: str, segment_order: int, req: SlideAudioRe
         suffix_audio_url=bundle.suffix.audio_url if bundle.suffix else None,
         suffix_cached=bundle.suffix.cached if bundle.suffix else True,
         newly_synthesized_chars=bundle.newly_synthesized_chars,
+    )
+
+
+@router.post(
+    "/lessons/{lesson_id}/live-interrupt/start",
+    response_model=LiveInterruptStartResponse,
+    dependencies=[Depends(rate_limiter)],
+)
+def start_live_interrupt(lesson_id: str, req: LiveInterruptStartRequest):
+    """
+    Start a NotebookLM-style Gemini Live voice interrupt.
+    Builds shared memory from the student's profile, lesson history up to the exact
+    interrupt slide, and session logs, then mints a single-use ephemeral token.
+    """
+    session = memory_store.lessons.get(lesson_id)
+    if not session:
+        raise HTTPException(status_code=404, detail=f"Lesson '{lesson_id}' not found")
+
+    student = student_repository.get_student(req.student_id)
+    if not student:
+        raise HTTPException(status_code=404, detail=f"Student '{req.student_id}' not found")
+
+    session_record = session_repository.get_session(req.session_id) if req.session_id else None
+    curr = session.current_version
+
+    system_instruction, memory_summary = build_live_shared_memory_prompt(
+        lesson_version=curr,
+        student=student,
+        current_segment_order=req.current_segment_order,
+        current_section_order=req.current_section_order,
+        paused_at_seconds=req.paused_at_seconds,
+        session_record=session_record,
+        initial_question_hint=req.initial_question_hint,
+    )
+
+    try:
+        token_data = mint_gemini_live_ephemeral_token(
+            system_instruction=system_instruction,
+            voice_name=req.voice_name,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Failed to mint Gemini Live token: {e}")
+
+    return LiveInterruptStartResponse(
+        interrupt_id=f"live_{uuid.uuid4().hex[:8]}",
+        ephemeral_token=token_data["ephemeral_token"],
+        ws_url=token_data["ws_url"],
+        model=token_data["model"],
+        api_version=token_data["api_version"],
+        voice_name=token_data["voice_name"],
+        expires_at=token_data["expires_at"],
+        new_session_expires_at=token_data["new_session_expires_at"],
+        memory_summary=memory_summary,
+        client_setup_payload=token_data["client_setup_payload"],
+    )
+
+
+@router.post(
+    "/lessons/{lesson_id}/live-interrupt/end",
+    response_model=LiveInterruptEndResponse,
+)
+def end_live_interrupt(lesson_id: str, req: LiveInterruptEndRequest):
+    """
+    Persist conversation transcripts from a Gemini Live interrupt back into
+    MongoDB student_lesson_sessions so shared memory spans future interrupts.
+    """
+    session = memory_store.lessons.get(lesson_id)
+    if not session:
+        raise HTTPException(status_code=404, detail=f"Lesson '{lesson_id}' not found")
+
+    student = student_repository.get_student(req.student_id)
+    if not student:
+        raise HTTPException(status_code=404, detail=f"Student '{req.student_id}' not found")
+
+    session_record = session_repository.get_session(req.session_id)
+    if not session_record:
+        raise HTTPException(status_code=404, detail=f"Session '{req.session_id}' not found")
+
+    section_order = resolve_section_order_for_segment(
+        lesson_version=session.current_version,
+        segment_order=req.current_segment_order,
+        explicit_section_order=req.current_section_order,
+    )
+
+    turns_saved = 0
+    latest_record = session_record
+    for turn in req.turns:
+        q = turn.student_text.strip()
+        a = turn.alma_text.strip()
+        if not q and not a:
+            continue
+        updated = session_repository.log_dialogue(
+            session_id=req.session_id,
+            section_order=section_order,
+            question=q or "[Voice interrupt]",
+            spoken_answer=a or "[Voice response]",
+        )
+        if updated:
+            latest_record = updated
+        turns_saved += 1
+
+    return LiveInterruptEndResponse(
+        status="saved",
+        session_id=req.session_id,
+        turns_saved=turns_saved,
+        total_dialogue_logs=len(latest_record.dialogue_logs),
     )

@@ -39,7 +39,7 @@ class PipelineConfig(BaseSettings):
 
     # Security & Guardrails
     allowed_origins: str = Field(
-        default="http://localhost:3000,http://127.0.0.1:3000,http://localhost:5000,https://alma-academy.tech,https://www.alma-academy.tech,https://api.alma-academy.tech",
+        default="http://localhost:3000,http://127.0.0.1:3000,http://localhost:5000,http://localhost:8501,http://127.0.0.1:8501,https://alma-academy.tech,https://www.alma-academy.tech,https://api.alma-academy.tech",
         alias="ALLOWED_ORIGINS",
     )
     alma_api_keys: str = Field(default="", alias="ALMA_API_KEYS")
@@ -65,5 +65,15 @@ class PipelineConfig(BaseSettings):
     tts_voice_name: str = Field(default="af_heart", alias="TTS_VOICE_NAME")
     tts_speaking_rate: float = Field(default=1.0, alias="TTS_SPEAKING_RATE")
     audio_cache_dir: Path = Field(default=ROOT_DIR / "data" / "audio", alias="AUDIO_CACHE_DIR")
+
+    # Gemini Live Interrupt Settings
+    gemini_live_model: str = Field(
+        default="gemini-2.5-flash-native-audio-preview-12-2025",
+        alias="GEMINI_LIVE_MODEL",
+    )
+    gemini_live_voice: str = Field(default="Kore", alias="GEMINI_LIVE_VOICE")
+    gemini_live_api_version: str = Field(default="v1alpha", alias="GEMINI_LIVE_API_VERSION")
+    gemini_live_session_ttl_minutes: int = Field(default=30, alias="GEMINI_LIVE_SESSION_TTL_MINUTES")
+    gemini_live_new_session_ttl_minutes: int = Field(default=2, alias="GEMINI_LIVE_NEW_SESSION_TTL_MINUTES")
 
 config = PipelineConfig()

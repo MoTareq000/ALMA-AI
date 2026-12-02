@@ -81,7 +81,7 @@ class MongoSessionRepository(BaseSessionRepository):
 
     def __init__(self):
         self.db = get_mongo_db()
-        self.collection = self.db["student_lesson_sessions"] if self.db is not None else None
+        self.collection = self.db["studentlessonsessions"] if self.db is not None else None
         self._local_cache: Dict[str, StudentSessionRecord] = {}
 
     def _sync_to_mongo(self, record: StudentSessionRecord):

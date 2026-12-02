@@ -25,7 +25,7 @@ def cleanup_stale_jobs_on_startup():
     if db is None:
         return
 
-    collection = db["lesson_generations"]
+    collection = db["lessongenerations"]
     stale_query = {"status": {"$in": ["pending", "processing"]}}
 
     try:

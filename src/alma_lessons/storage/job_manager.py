@@ -40,7 +40,7 @@ class JobManager:
         try:
             from .mongo_client import get_mongo_db
             db = get_mongo_db()
-            self._collection = db["lesson_generations"] if db is not None else None
+            self._collection = db["lessongenerations"] if db is not None else None
             self._legacy_collection = db["lesson_jobs"] if db is not None else None
         except Exception:
             self._collection = None
