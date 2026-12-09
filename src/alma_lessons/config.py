@@ -26,6 +26,10 @@ class PipelineConfig(BaseSettings):
     default_bridge_model: str = Field(default="gemini-2.5-flash-lite", alias="DEFAULT_BRIDGE_MODEL")
     default_gemini_model: str = Field(default="gemini-2.5-flash-lite", alias="DEFAULT_GEMINI_MODEL")
     default_groq_model: str = Field(default="llama-3.3-70b-versatile", alias="DEFAULT_GROQ_MODEL")
+    groq_fallback_models: str = Field(
+        default="meta-llama/llama-4-scout-17b-16e-instruct,llama-3.1-8b-instant",
+        alias="GROQ_FALLBACK_MODELS",
+    )
     default_openrouter_model: str = Field(default="google/gemma-4-31b-it:free", alias="DEFAULT_OPENROUTER_MODEL")
     openrouter_fallback_models: str = Field(
         default="google/gemma-4-26b-a4b-it:free,nvidia/nemotron-3.5-lightning:free,meta/muse-ember-1.1:free",

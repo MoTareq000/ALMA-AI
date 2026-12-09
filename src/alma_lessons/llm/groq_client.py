@@ -1,7 +1,7 @@
 import json
 import re
 import time
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 from groq import Groq
 import structlog
 from .interface import BaseLLMClient, LLMResponse
@@ -9,22 +9,134 @@ from ..config import config
 
 logger = structlog.get_logger(__name__)
 
-class GroqLLMClient(BaseLLMClient):
-    """Groq client adapter using official groq SDK."""
+_TRANSIENT_STATUS_CODES = {429, 500, 502, 503, 504}
+_FALLBACK_STATUS_CODES = {404, 413, 429, 500, 502, 503, 504}
+_INCOMPATIBLE_PREFIXES = ("gemini-", "models/", "google/", "anthropic/", "openai/gpt-")
+_INCOMPATIBLE_SUFFIXES = (":free", ":batch")
 
-    def __init__(self, api_key: Optional[str] = None, default_model: Optional[str] = None):
-        key = api_key or config.groq_api_key
+
+class GroqLLMClient(BaseLLMClient):
+    """Groq client adapter with transient retries, response_format fallback, and model fallback chain."""
+
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        default_model: Optional[str] = None,
+        fallback_models: Optional[List[str]] = None,
+    ):
+        raw_key = api_key if api_key is not None else config.groq_api_key
+        key = (raw_key or "").strip().strip('"').strip("'")
         self.client = Groq(api_key=key) if key else None
-        self.default_model = default_model or config.default_groq_model
+        self.default_model = (default_model or config.default_groq_model).strip()
+        if fallback_models is not None:
+            self.fallback_models = [m.strip() for m in fallback_models if m and m.strip()]
+        else:
+            raw_fallbacks = getattr(config, "groq_fallback_models", "") or ""
+            self.fallback_models = [m.strip() for m in raw_fallbacks.split(",") if m.strip()]
+
+    @staticmethod
+    def is_incompatible_model(model_id: Optional[str]) -> bool:
+        """Return True for obvious non-Groq model IDs (Gemini, OpenRouter :free/:batch, Anthropic, OpenAI)."""
+        cleaned = (model_id or "").strip().lower()
+        if not cleaned:
+            return True
+        return cleaned.startswith(_INCOMPATIBLE_PREFIXES) or cleaned.endswith(_INCOMPATIBLE_SUFFIXES)
 
     def _clean_json_text(self, text: str) -> str:
         """Strip markdown code fence blocks if returned by model."""
         text = text.strip()
-        # Remove ```json ... ``` or ``` ... ```
         fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", text, re.IGNORECASE)
         if fence_match:
             return fence_match.group(1).strip()
         return text
+
+    def _normalize_model_id(self, model_id: Optional[str]) -> str:
+        """Replace empty or incompatible model IDs with default_model."""
+        cleaned = (model_id or "").strip()
+        if self.is_incompatible_model(cleaned):
+            if cleaned:
+                logger.warning(
+                    "groq_invalid_model_id",
+                    requested_model=cleaned,
+                    fallback_model=self.default_model,
+                )
+            return self.default_model
+        return cleaned
+
+    def _build_candidate_models(self, requested_model: Optional[str]) -> List[str]:
+        """Build deduplicated ordered list of candidate models starting with the normalized primary model."""
+        primary = self._normalize_model_id(requested_model or self.default_model)
+        candidates: List[str] = []
+        for m in [primary, *self.fallback_models]:
+            normalized = self._normalize_model_id(m)
+            if normalized not in candidates:
+                candidates.append(normalized)
+        return candidates
+
+    def _parse_json_output(self, raw_content: str) -> Any:
+        """Parse JSON output with json_repair fallback."""
+        cleaned = self._clean_json_text(raw_content)
+        try:
+            return json.loads(cleaned)
+        except Exception:
+            try:
+                import json_repair
+
+                parsed = json_repair.loads(cleaned)
+                if not isinstance(parsed, (dict, list)):
+                    raise ValueError(f"json_repair did not return a dict or list: {parsed}")
+                return parsed
+            except Exception as err:
+                raise ValueError(f"Failed to parse model output as JSON: {err}\nOutput was:\n{raw_content}")
+
+    def _call_single_model(
+        self,
+        model_id: str,
+        messages: List[Dict[str, str]],
+        json_mode: bool,
+        temperature: float,
+        max_tokens: int,
+    ) -> tuple[Any, float]:
+        """Call a single Groq model with transient retries and response_format fallback on 400."""
+        max_retries = 2
+        use_response_format = json_mode
+
+        for attempt in range(max_retries):
+            kwargs: Dict[str, Any] = {
+                "model": model_id,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            }
+            if use_response_format:
+                kwargs["response_format"] = {"type": "json_object"}
+
+            start_time = time.perf_counter()
+            try:
+                completion = self.client.chat.completions.create(**kwargs)
+                elapsed_ms = (time.perf_counter() - start_time) * 1000.0
+                return completion, elapsed_ms
+            except Exception as exc:
+                status_code = getattr(exc, "status_code", None)
+                if status_code == 400 and use_response_format:
+                    logger.warning(
+                        "groq_response_format_failed",
+                        model=model_id,
+                        error=str(exc),
+                    )
+                    use_response_format = False
+                    kwargs.pop("response_format", None)
+                    start_time = time.perf_counter()
+                    completion = self.client.chat.completions.create(**kwargs)
+                    elapsed_ms = (time.perf_counter() - start_time) * 1000.0
+                    return completion, elapsed_ms
+
+                if status_code in _TRANSIENT_STATUS_CODES and attempt < max_retries - 1:
+                    time.sleep(2.0 * (attempt + 1))
+                    continue
+                raise
+
+        raise RuntimeError(f"Exhausted retries for Groq model '{model_id}'")
 
     def generate(
         self,
@@ -38,59 +150,67 @@ class GroqLLMClient(BaseLLMClient):
         if not self.client:
             raise ValueError("Groq API key is not configured. Set GROQ_API_KEY in your .env file.")
 
-        chosen_model = model or self.default_model
-        messages = []
+        messages: List[Dict[str, str]] = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": prompt})
 
-        kwargs: Dict[str, Any] = {
-            "model": chosen_model,
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-        }
-        if json_mode:
-            kwargs["response_format"] = {"type": "json_object"}
+        candidates = self._build_candidate_models(model)
+        last_error: Optional[Exception] = None
 
-        start_time = time.perf_counter()
-        completion = self.client.chat.completions.create(**kwargs)
-        elapsed_ms = (time.perf_counter() - start_time) * 1000.0
-
-        raw_content = completion.choices[0].message.content or ""
-        parsed_json = None
-        if json_mode:
-            cleaned = self._clean_json_text(raw_content)
+        for idx, candidate_model in enumerate(candidates):
+            has_next = idx < len(candidates) - 1
             try:
-                parsed_json = json.loads(cleaned)
-            except Exception:
-                try:
-                    import json_repair
-                    parsed_json = json_repair.loads(cleaned)
-                    if not isinstance(parsed_json, (dict, list)):
-                        raise ValueError(f"json_repair did not return a dict or list: {parsed_json}")
-                except Exception as err:
-                    raise ValueError(f"Failed to parse model output as JSON: {err}\nOutput was:\n{raw_content}")
+                completion, elapsed_ms = self._call_single_model(
+                    model_id=candidate_model,
+                    messages=messages,
+                    json_mode=json_mode,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+                choices = getattr(completion, "choices", None) or []
+                raw_content = (choices[0].message.content or "") if choices else ""
+                if not raw_content.strip():
+                    raise ValueError(f"Groq model '{candidate_model}' returned empty content.")
 
-        usage = getattr(completion, "usage", None)
-        prompt_tokens = getattr(usage, "prompt_tokens", 0) if usage else 0
-        completion_tokens = getattr(usage, "completion_tokens", 0) if usage else 0
+                parsed_json = self._parse_json_output(raw_content) if json_mode else None
 
-        logger.info(
-            "llm_call_completed",
-            provider="groq",
-            model=chosen_model,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=prompt_tokens + completion_tokens,
-            latency_ms=round(elapsed_ms, 2),
-        )
+                usage = getattr(completion, "usage", None)
+                prompt_tokens = getattr(usage, "prompt_tokens", 0) if usage else 0
+                completion_tokens = getattr(usage, "completion_tokens", 0) if usage else 0
 
-        return LLMResponse(
-            content=raw_content,
-            parsed_json=parsed_json,
-            model_name=chosen_model,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            latency_ms=elapsed_ms,
-        )
+                logger.info(
+                    "llm_call_completed",
+                    provider="groq",
+                    model=candidate_model,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    total_tokens=prompt_tokens + completion_tokens,
+                    latency_ms=round(elapsed_ms, 2),
+                )
+
+                return LLMResponse(
+                    content=raw_content,
+                    parsed_json=parsed_json,
+                    model_name=candidate_model,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    latency_ms=elapsed_ms,
+                )
+            except Exception as exc:
+                last_error = exc
+                status_code = getattr(exc, "status_code", None)
+                if has_next and (status_code in _FALLBACK_STATUS_CODES or status_code is None or isinstance(exc, ValueError)):
+                    logger.warning(
+                        "groq_model_fallback",
+                        failed_model=candidate_model,
+                        next_model=candidates[idx + 1],
+                        status_code=status_code,
+                        error=str(exc),
+                    )
+                    continue
+                if not has_next:
+                    break
+                raise
+
+        raise ValueError(f"Groq API failed across models {candidates}: {last_error}")

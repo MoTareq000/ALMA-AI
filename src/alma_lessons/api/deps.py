@@ -19,9 +19,14 @@ def get_llm_client(provider: Optional[str] = "gemini", model: Optional[str] = No
             default_model=model_clean or config.default_generator_model
         )
     elif "groq" in provider_str:
+        groq_model = (
+            model_clean
+            if (model_clean and not GroqLLMClient.is_incompatible_model(model_clean))
+            else config.default_groq_model
+        )
         return GroqLLMClient(
             api_key=config.groq_api_key,
-            default_model=model_clean or config.default_groq_model
+            default_model=groq_model
         )
     elif "openrouter" in provider_str:
         openrouter_model = model_clean if (model_clean and "/" in model_clean) else config.default_openrouter_model
