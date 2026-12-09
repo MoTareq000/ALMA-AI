@@ -24,9 +24,10 @@ def get_llm_client(provider: Optional[str] = "gemini", model: Optional[str] = No
             default_model=model_clean or config.default_groq_model
         )
     elif "openrouter" in provider_str:
+        openrouter_model = model_clean if (model_clean and "/" in model_clean) else config.default_openrouter_model
         return OpenRouterLLMClient(
             api_key=config.openrouter_api_key,
-            default_model=model_clean or config.default_openrouter_model
+            default_model=openrouter_model
         )
     elif "fake" in provider_str:
         return FakeLLMClient()
