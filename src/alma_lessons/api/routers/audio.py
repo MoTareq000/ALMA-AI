@@ -6,6 +6,7 @@ from fastapi.responses import FileResponse
 
 from ...config import config
 from ...storage import memory_store
+from ...segmentation import ensure_lesson_segmented
 from ...tts import get_tts_client, synthesize_cached_part
 from ..security import verify_api_key, rate_limiter
 
@@ -45,6 +46,7 @@ def synthesize_lesson_audio(
     if not session:
         raise HTTPException(status_code=404, detail=f"Lesson '{lesson_id}' not found")
 
+    ensure_lesson_segmented(session, memory_store)
     version = session.current_version
     if not version or not version.segmentation or not version.segmentation.topics:
         raise HTTPException(status_code=400, detail="Lesson has no segmented topics to synthesize")

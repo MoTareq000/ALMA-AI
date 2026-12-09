@@ -371,3 +371,91 @@ def test_elevenlabs_falls_back_to_backup_key_on_429_or_401():
             tts.synthesize_with_metadata("Hello ALMA!")
 
 
+def test_unsegmented_lesson_auto_segments_on_runtime_and_audio():
+    """Seeded lessons with segmentation=None must auto-segment instead of returning 400."""
+    from alma_lessons.storage import student_repository
+    from alma_lessons.storage.student_repository import StudentProfile
+
+    if not student_repository.get_student("stu_autoseg_test"):
+        student_repository.create_student(
+            StudentProfile(
+                student_id="stu_autoseg_test",
+                first_name="Laila",
+                last_name="Samir",
+                email="laila@test.edu",
+                student_code="LAILA-01",
+                grade_level="Grade 8",
+            )
+        )
+
+    def _create_unsegmented(topic: str):
+        spec = LessonSpec(
+            subject="CS",
+            topic=topic,
+            programming_language="Python",
+            grade_level="Grade 8",
+            learning_objectives=["Understand data types"],
+        )
+        content = LessonContent(
+            title=topic,
+            programming_language="Python",
+            grade_level="Grade 8",
+            target_duration_minutes=12,
+            introduction=[Block(type="paragraph", text=f"Welcome to {topic}.")],
+            objectives=["Understand data types"],
+            sections=[
+                Section(
+                    order=1,
+                    title="Concept Overview",
+                    purpose="Introduce the core concept",
+                    blocks=[
+                        Block(type="paragraph", text="Integers store whole numbers and strings store text."),
+                        Block(type="code", language="python", code="age = 14\nprint(age)"),
+                    ],
+                )
+            ],
+            conclusion=[Block(type="paragraph", text=f"Great work completing {topic}!")],
+        )
+        return memory_store.create_lesson(spec=spec, content=content, segmentation=None)
+
+    # 1. Runtime /start and /segments/1/audio auto-segment on the fly
+    sess_runtime = _create_unsegmented("Data Types Seeded Runtime")
+    assert sess_runtime.current_version.segmentation is None
+
+    r_start = client.post(
+        f"/api/v1/runtime/lessons/{sess_runtime.lesson_id}/start",
+        json={"student_id": "stu_autoseg_test"},
+    )
+    assert r_start.status_code == 200
+    start_data = r_start.json()
+    assert start_data["total_segments"] >= 3
+    assert start_data["segmentation"] is not None
+    assert len(start_data["segmentation"]["topics"]) >= 3
+
+    r_audio = client.post(
+        f"/api/v1/runtime/lessons/{sess_runtime.lesson_id}/segments/1/audio",
+        json={
+            "student_id": "stu_autoseg_test",
+            "provider": "fake",
+            "voice_name": "fake_voice",
+            "use_personalized": True,
+        },
+    )
+    assert r_audio.status_code == 200
+    audio_data = r_audio.json()
+    assert audio_data["core_audio_url"].startswith("/api/v1/audio/")
+    assert audio_data["prefix_audio_url"].startswith("/api/v1/audio/")
+    assert audio_data["suffix_audio_url"].startswith("/api/v1/audio/")
+
+    # 2. /synthesize-audio also auto-segments when called directly on an unsegmented lesson
+    sess_synth = _create_unsegmented("Data Types Seeded Synth")
+    assert sess_synth.current_version.segmentation is None
+
+    r_synth = client.post(f"/api/v1/lessons/{sess_synth.lesson_id}/synthesize-audio?provider=fake")
+    assert r_synth.status_code == 200
+    synth_data = r_synth.json()
+    assert synth_data["status"] == "success"
+    assert synth_data["total_segments"] >= 3
+
+
+

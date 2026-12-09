@@ -114,37 +114,40 @@ class BasicLessonSegmenter:
         # 1. Introduction Topic
         if lesson.introduction:
             intro_segs = self._segment_blocks("Introduction", lesson.introduction, topic_order=1, lesson_order_start=global_order)
-            topics.append(TopicSegmentation(
-                topic_title="Introduction",
-                order=1,
-                purpose="Engaging lesson overview and context setting",
-                segments=intro_segs
-            ))
-            global_order += len(intro_segs)
+            if intro_segs:
+                topics.append(TopicSegmentation(
+                    topic_title="Introduction",
+                    order=1,
+                    purpose="Engaging lesson overview and context setting",
+                    segments=intro_segs
+                ))
+                global_order += len(intro_segs)
 
         # 2. Main Instruction Sections
         for sec in lesson.sections:
             sec_order = len(topics) + 1
             sec_segs = self._segment_blocks(sec.title, sec.blocks, topic_order=sec_order, lesson_order_start=global_order)
-            topics.append(TopicSegmentation(
-                topic_title=sec.title,
-                order=sec_order,
-                purpose=sec.purpose,
-                segments=sec_segs
-            ))
-            global_order += len(sec_segs)
+            if sec_segs:
+                topics.append(TopicSegmentation(
+                    topic_title=sec.title,
+                    order=sec_order,
+                    purpose=sec.purpose,
+                    segments=sec_segs
+                ))
+                global_order += len(sec_segs)
 
         # 3. Conclusion Topic
         if lesson.conclusion:
             concl_order = len(topics) + 1
             concl_segs = self._segment_blocks("Conclusion & Next Steps", lesson.conclusion, topic_order=concl_order, lesson_order_start=global_order)
-            topics.append(TopicSegmentation(
-                topic_title="Conclusion & Next Steps",
-                order=concl_order,
-                purpose="Summary, celebration of milestones, and practical challenges",
-                segments=concl_segs
-            ))
-            global_order += len(concl_segs)
+            if concl_segs:
+                topics.append(TopicSegmentation(
+                    topic_title="Conclusion & Next Steps",
+                    order=concl_order,
+                    purpose="Summary, celebration of milestones, and practical challenges",
+                    segments=concl_segs
+                ))
+                global_order += len(concl_segs)
 
         # Determine max slide cap if in test mode or explicitly requested
         max_slides = getattr(spec, "max_slides", None) if spec else None
@@ -214,4 +217,27 @@ class BasicLessonSegmenter:
             est_total_duration_minutes=total_minutes,
             topics=topics
         )
+
+
+def ensure_lesson_segmented(session, store=None) -> Optional[LessonSegmentation]:
+    """Ensure a lesson's current version has non-empty segmented topics, auto-segmenting and persisting if missing."""
+    curr = getattr(session, "current_version", None)
+    if curr is None:
+        return None
+
+    existing = getattr(curr, "segmentation", None)
+    if existing and existing.topics and any(t.segments for t in existing.topics):
+        return existing
+
+    content = getattr(curr, "content", None)
+    if content is None:
+        return existing
+
+    seg = BasicLessonSegmenter().segment_lesson(content, spec=getattr(session, "spec", None))
+    if seg.topics and any(t.segments for t in seg.topics):
+        curr.segmentation = seg
+        if store is not None and hasattr(store, "_persist"):
+            store._persist(session)
+    return curr.segmentation
+
 

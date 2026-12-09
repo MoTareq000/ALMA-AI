@@ -17,6 +17,7 @@ from ...domain import LessonContent
 from ...config import config
 from ...tts import get_tts_client, build_slide_audio_bundle
 from ...classification import ArchetypeClassifier
+from ...segmentation import ensure_lesson_segmented
 from ...runtime import (
     build_live_shared_memory_prompt,
     mint_gemini_live_ephemeral_token,
@@ -79,6 +80,7 @@ def start_lesson(lesson_id: str, req: StartLessonSessionRequest):
     if not session:
         raise HTTPException(status_code=404, detail=f"Lesson '{lesson_id}' not found")
 
+    ensure_lesson_segmented(session, memory_store)
     curr = session.current_version
     content: LessonContent = curr.content
 
@@ -315,6 +317,7 @@ def get_slide_audio_bundle(lesson_id: str, segment_order: int, req: SlideAudioRe
     if not session:
         raise HTTPException(status_code=404, detail=f"Lesson '{lesson_id}' not found")
 
+    ensure_lesson_segmented(session, memory_store)
     curr = session.current_version
     if not curr or not curr.segmentation or not curr.segmentation.topics:
         raise HTTPException(status_code=400, detail="Lesson has no segmented topics")
