@@ -326,3 +326,48 @@ def test_runtime_slide_audio_bundle_endpoint():
     assert client.get(b_data["core_audio_url"]).status_code == 200
     assert client.get(b_data["suffix_audio_url"]).status_code == 200
 
+
+def test_elevenlabs_uses_primary_key_when_successful():
+    from unittest.mock import MagicMock, patch
+    from alma_lessons.tts.elevenlabs_tts import ElevenLabsTTSClient
+
+    ok_resp = MagicMock(status_code=200, content=b"primary-audio")
+    with patch("alma_lessons.tts.elevenlabs_tts.requests.post", return_value=ok_resp) as mock_post:
+        tts = ElevenLabsTTSClient(api_key="primary_key", backup_api_key="backup_key", allow_fallback=False)
+        audio, provider, _ = tts.synthesize_with_metadata("Hello ALMA!")
+
+    assert audio == b"primary-audio"
+    assert provider == "elevenlabs"
+    assert mock_post.call_count == 1
+    assert mock_post.call_args.kwargs["headers"]["xi-api-key"] == "primary_key"
+
+
+def test_elevenlabs_falls_back_to_backup_key_on_429_or_401():
+    from unittest.mock import MagicMock, patch
+    import pytest
+    from alma_lessons.tts.elevenlabs_tts import ElevenLabsTTSClient
+
+    for status in (401, 429):
+        fail_resp = MagicMock(status_code=status, text="quota/auth failure")
+        ok_resp = MagicMock(status_code=200, content=b"backup-audio")
+        with patch("alma_lessons.tts.elevenlabs_tts.requests.post", side_effect=[fail_resp, ok_resp]) as mock_post:
+            tts = ElevenLabsTTSClient(api_key="primary_key", backup_api_key="backup_key", allow_fallback=False)
+            audio, provider, _ = tts.synthesize_with_metadata("Hello ALMA!")
+
+        assert audio == b"backup-audio"
+        assert provider == "elevenlabs"
+        assert mock_post.call_count == 2
+        assert mock_post.call_args_list[0].kwargs["headers"]["xi-api-key"] == "primary_key"
+        assert mock_post.call_args_list[1].kwargs["headers"]["xi-api-key"] == "backup_key"
+
+    # Both fail and allow_fallback=False raises
+    both_fail = [
+        MagicMock(status_code=429, text="primary exhausted"),
+        MagicMock(status_code=401, text="backup unauthorized"),
+    ]
+    with patch("alma_lessons.tts.elevenlabs_tts.requests.post", side_effect=both_fail):
+        tts = ElevenLabsTTSClient(api_key="primary_key", backup_api_key="backup_key", allow_fallback=False)
+        with pytest.raises(RuntimeError, match="HTTP 401"):
+            tts.synthesize_with_metadata("Hello ALMA!")
+
+

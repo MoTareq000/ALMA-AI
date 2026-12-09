@@ -1,5 +1,5 @@
 import os
-from typing import Optional, Dict, Tuple
+from typing import Optional, Dict, Tuple, List
 import requests
 import structlog
 from .interface import BaseTTSClient
@@ -32,11 +32,20 @@ class ElevenLabsTTSClient(BaseTTSClient):
 
     provider_name = "elevenlabs"
 
-    def __init__(self, api_key: Optional[str] = None, allow_fallback: bool = True):
-        if api_key is not None:
-            self.api_key = api_key
-        else:
-            self.api_key = config.elevenlabs_api_key or os.environ.get("ELEVENLABS_API_KEY", "")
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        backup_api_key: Optional[str] = None,
+        allow_fallback: bool = True,
+    ):
+        raw_primary = api_key if api_key is not None else (config.elevenlabs_api_key or os.environ.get("ELEVENLABS_API_KEY", ""))
+        raw_backup = (
+            backup_api_key
+            if backup_api_key is not None
+            else (getattr(config, "elevenlabs_backup_api_key", "") or os.environ.get("ELEVENLABS_BACKUP_API_KEY", ""))
+        )
+        self.api_key = (raw_primary or "").strip().strip('"').strip("'")
+        self.backup_api_key = (raw_backup or "").strip().strip('"').strip("'")
         self.base_url = "https://api.elevenlabs.io/v1/text-to-speech"
         self.model_id = "eleven_turbo_v2_5"
         self.allow_fallback = allow_fallback
@@ -68,6 +77,56 @@ class ElevenLabsTTSClient(BaseTTSClient):
         )
         return audio_bytes
 
+    def _candidate_api_keys(self) -> List[str]:
+        """Return ordered, deduplicated non-empty ElevenLabs API keys (primary, then backup)."""
+        keys: List[str] = []
+        for k in (self.api_key, self.backup_api_key):
+            if k and k not in keys:
+                keys.append(k)
+        return keys
+
+    def _synthesize_with_key(
+        self,
+        url: str,
+        api_key: str,
+        clean_text: str,
+        base_voice_settings: Dict[str, float],
+    ) -> bytes:
+        """Attempt ElevenLabs synthesis using a single API key (with 400 multilingual fallback)."""
+        headers = {
+            "xi-api-key": api_key,
+            "Content-Type": "application/json",
+            "Accept": "audio/mpeg",
+        }
+        payload = {
+            "text": clean_text,
+            "model_id": self.model_id,
+            "voice_settings": dict(base_voice_settings),
+        }
+
+        resp = requests.post(url, json=payload, headers=headers, timeout=20)
+        if resp.status_code == 200:
+            return resp.content
+
+        logger.warning(
+            "elevenlabs_api_non_200",
+            status_code=resp.status_code,
+            response_text=resp.text[:200],
+        )
+
+        # Try fallback model if turbo failed with 400 (strip speed in case model rejects it)
+        if resp.status_code == 400:
+            fallback_payload = {
+                "text": clean_text,
+                "model_id": "eleven_multilingual_v2",
+                "voice_settings": {"stability": 0.5, "similarity_boost": 0.75},
+            }
+            retry_resp = requests.post(url, json=fallback_payload, headers=headers, timeout=20)
+            if retry_resp.status_code == 200:
+                return retry_resp.content
+
+        raise RuntimeError(f"ElevenLabs API returned HTTP {resp.status_code}: {resp.text[:150]}")
+
     def synthesize_with_metadata(
         self,
         text: str,
@@ -81,12 +140,6 @@ class ElevenLabsTTSClient(BaseTTSClient):
         voice_id = self._resolve_voice_id(voice_name)
         url = f"{self.base_url}/{voice_id}"
 
-        headers = {
-            "xi-api-key": self.api_key,
-            "Content-Type": "application/json",
-            "Accept": "audio/mpeg",
-        }
-
         voice_settings: Dict[str, float] = {
             "stability": 0.5,
             "similarity_boost": 0.75,
@@ -94,12 +147,6 @@ class ElevenLabsTTSClient(BaseTTSClient):
         if speaking_rate is not None:
             # ElevenLabs voice_settings.speed supports [0.7, 1.2]
             voice_settings["speed"] = round(max(0.7, min(1.2, float(speaking_rate))), 2)
-
-        payload = {
-            "text": clean_text,
-            "model_id": self.model_id,
-            "voice_settings": voice_settings,
-        }
 
         logger.info(
             "elevenlabs_tts_synthesis_requested",
@@ -110,29 +157,29 @@ class ElevenLabsTTSClient(BaseTTSClient):
         )
 
         try:
-            if not self.api_key:
+            candidate_keys = self._candidate_api_keys()
+            if not candidate_keys:
                 raise ValueError("Missing ELEVENLABS_API_KEY")
 
-            resp = requests.post(url, json=payload, headers=headers, timeout=20)
+            last_error: Optional[Exception] = None
+            for idx, active_key in enumerate(candidate_keys):
+                try:
+                    audio_bytes = self._synthesize_with_key(
+                        url=url,
+                        api_key=active_key,
+                        clean_text=clean_text,
+                        base_voice_settings=voice_settings,
+                    )
+                    return audio_bytes, self.provider_name, voice_id
+                except Exception as key_err:
+                    last_error = key_err
+                    if idx < len(candidate_keys) - 1:
+                        logger.warning(
+                            "elevenlabs_tts_switching_to_backup_key",
+                            error=str(key_err),
+                        )
 
-            if resp.status_code == 200:
-                return resp.content, self.provider_name, voice_id
-
-            logger.warning(
-                "elevenlabs_api_non_200",
-                status_code=resp.status_code,
-                response_text=resp.text[:200],
-            )
-
-            # Try fallback model if turbo failed with 400 (strip speed in case model rejects it)
-            if resp.status_code == 400:
-                payload["model_id"] = "eleven_multilingual_v2"
-                payload["voice_settings"] = {"stability": 0.5, "similarity_boost": 0.75}
-                retry_resp = requests.post(url, json=payload, headers=headers, timeout=20)
-                if retry_resp.status_code == 200:
-                    return retry_resp.content, self.provider_name, voice_id
-
-            raise RuntimeError(f"ElevenLabs API returned HTTP {resp.status_code}: {resp.text[:150]}")
+            raise last_error if last_error is not None else RuntimeError("ElevenLabs synthesis failed")
 
         except Exception as e:
             if not self.allow_fallback:
