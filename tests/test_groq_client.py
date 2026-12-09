@@ -23,6 +23,7 @@ def _make_completion(content: str, prompt_tokens: int = 10, completion_tokens: i
 @patch("alma_lessons.llm.groq_client.Groq")
 def test_groq_client_init_strips_key_and_sets_default(mock_groq):
     client = GroqLLMClient(api_key='  "gsk-test-key"  ')
+    assert client.default_model == "openai/gpt-oss-120b"
     assert client.default_model == config.default_groq_model
     mock_groq.assert_called_once_with(api_key="gsk-test-key")
 
@@ -55,11 +56,11 @@ def test_groq_retries_without_response_format_on_400(mock_groq):
     ]
     mock_groq.return_value = mock_sdk
 
-    client = GroqLLMClient(api_key="test_key", default_model="llama-3.3-70b-versatile")
+    client = GroqLLMClient(api_key="test_key", default_model="openai/gpt-oss-120b")
     resp = client.generate(prompt="Give JSON", json_mode=True)
 
     assert resp.parsed_json == {"status": "recovered"}
-    assert resp.model_name == "llama-3.3-70b-versatile"
+    assert resp.model_name == "openai/gpt-oss-120b"
     assert mock_sdk.chat.completions.create.call_count == 2
     first_kwargs = mock_sdk.chat.completions.create.call_args_list[0].kwargs
     second_kwargs = mock_sdk.chat.completions.create.call_args_list[1].kwargs
@@ -74,7 +75,7 @@ def test_groq_falls_back_to_next_model_on_error(mock_groq, mock_sleep, status_co
     mock_sdk = MagicMock()
 
     def side_effect(**kwargs):
-        if kwargs["model"] == "llama-3.3-70b-versatile":
+        if kwargs["model"] == "openai/gpt-oss-120b":
             raise _FakeStatusError(status_code, f"HTTP {status_code}")
         return _make_completion('{"fallback": true}')
 
@@ -83,13 +84,13 @@ def test_groq_falls_back_to_next_model_on_error(mock_groq, mock_sleep, status_co
 
     client = GroqLLMClient(
         api_key="test_key",
-        default_model="llama-3.3-70b-versatile",
-        fallback_models=["llama-3.1-8b-instant"],
+        default_model="openai/gpt-oss-120b",
+        fallback_models=["qwen/qwen3.8-27b", "openai/gpt-oss-20b"],
     )
     resp = client.generate(prompt="Give JSON", json_mode=True)
 
     assert resp.parsed_json == {"fallback": True}
-    assert resp.model_name == "llama-3.1-8b-instant"
+    assert resp.model_name == "qwen/qwen3.8-27b"
 
 
 @pytest.mark.parametrize("bad_model", ["gemini-3.5-flash-lite", "google/gemma-4-31b-it:free"])
@@ -101,16 +102,23 @@ def test_groq_normalizes_incompatible_model_ids_and_deps_sanitizes(mock_groq, ba
 
     client = GroqLLMClient(
         api_key="test_key",
-        default_model="llama-3.3-70b-versatile",
+        default_model="openai/gpt-oss-120b",
         fallback_models=[],
     )
     resp = client.generate(prompt="Hi", model=bad_model, json_mode=True)
-    assert resp.model_name == "llama-3.3-70b-versatile"
-    assert mock_sdk.chat.completions.create.call_args.kwargs["model"] == "llama-3.3-70b-versatile"
+    assert resp.model_name == "openai/gpt-oss-120b"
+    assert mock_sdk.chat.completions.create.call_args.kwargs["model"] == "openai/gpt-oss-120b"
 
     resolved = get_llm_client(provider="groq", model=bad_model)
     assert isinstance(resolved, GroqLLMClient)
     assert resolved.default_model == config.default_groq_model
+
+
+def test_groq_accepts_gpt_oss_models():
+    assert GroqLLMClient.is_incompatible_model("openai/gpt-oss-120b") is False
+    resolved = get_llm_client(provider="groq", model="openai/gpt-oss-20b")
+    assert isinstance(resolved, GroqLLMClient)
+    assert resolved.default_model == "openai/gpt-oss-20b"
 
 
 @patch("alma_lessons.llm.groq_client.time.sleep")
@@ -122,8 +130,8 @@ def test_groq_raises_when_all_models_fail(mock_groq, mock_sleep):
 
     client = GroqLLMClient(
         api_key="test_key",
-        default_model="llama-3.3-70b-versatile",
-        fallback_models=["llama-3.1-8b-instant"],
+        default_model="openai/gpt-oss-120b",
+        fallback_models=["qwen/qwen3.8-27b", "openai/gpt-oss-20b"],
     )
     with pytest.raises(ValueError, match="Groq API failed across models"):
         client.generate(prompt="Hi", json_mode=True)

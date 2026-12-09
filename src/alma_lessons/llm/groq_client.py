@@ -11,7 +11,7 @@ logger = structlog.get_logger(__name__)
 
 _TRANSIENT_STATUS_CODES = {429, 500, 502, 503, 504}
 _FALLBACK_STATUS_CODES = {404, 413, 429, 500, 502, 503, 504}
-_INCOMPATIBLE_PREFIXES = ("gemini-", "models/", "google/", "anthropic/", "openai/gpt-")
+_INCOMPATIBLE_PREFIXES = ("gemini-", "models/", "google/", "anthropic/")
 _INCOMPATIBLE_SUFFIXES = (":free", ":batch")
 
 
