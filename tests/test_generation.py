@@ -102,3 +102,28 @@ def test_sanitize_whiteboard_payload_preserves_valid_and_drops_invalid():
     assert _sanitize_whiteboard_payload({"plan": {"beats": [{"layout": "statement", "steps": [{"say": "   "}]}]}}) is None
     assert _sanitize_whiteboard_payload({"plan": {"beats": [{"layout": "algorithm", "algorithm": "search", "values": [1, 2], "steps": [{"say": "No target"}]}]}}) is None
 
+    # Empty diagram beat (only say, no nodes) must auto-repair into a visible flow beat
+    empty_diagram = {
+        "plan": {
+            "title": "The Restaurant Metaphor",
+            "beats": [
+                {
+                    "layout": "diagram",
+                    "title": "The Restaurant Metaphor",
+                    "say": "Let us visualize how a web application mirrors a restaurant.",
+                    "steps": [
+                        {"say": "The customer views the menu and makes requests at the table."},
+                        {"say": "The waiter carries messages back and forth as our API bridge."},
+                        {"say": "The kitchen cooks food and manages supplies as the backend server."},
+                    ],
+                }
+            ],
+        }
+    }
+    repaired = _sanitize_whiteboard_payload(empty_diagram)
+    assert repaired is not None
+    beat0 = repaired["plan"]["beats"][0]
+    assert beat0["layout"] == "flow"
+    assert all(s.get("title") and s.get("detail") for s in beat0["steps"])
+
+

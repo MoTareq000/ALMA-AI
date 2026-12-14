@@ -41,8 +41,61 @@ ALGORITHM_VALUE_LIMITS = {
 }
 
 
+def _short_label(sentence: str, max_words: int = 3, max_chars: int = 22) -> str:
+    words = [w.strip(".,!?;:\"'()") for w in str(sentence or "").split() if w.strip(".,!?;:\"'()")]
+    if not words:
+        return "Step"
+    label = " ".join(words[:max_words])
+    if len(label) > max_chars:
+        label = label[: max_chars - 1].rstrip() + "…"
+    return label
+
+
+def _short_detail(sentence: str, max_chars: int = 56) -> str:
+    clean = " ".join(str(sentence or "").split()).strip()
+    if len(clean) <= max_chars:
+        return clean
+    cut = clean[: max_chars - 1]
+    last_sp = cut.rfind(" ")
+    if last_sp > max_chars // 2:
+        cut = cut[:last_sp]
+    return cut.rstrip(",;:-— ") + "…"
+
+
+def _convert_say_steps_to_visual_beat(beat: Dict[str, Any]) -> Dict[str, Any]:
+    """Convert a say-only beat into a guaranteed-visible flow (2-4 steps) or recap beat."""
+    steps = beat.get("steps") or []
+    if 2 <= len(steps) <= 4:
+        repaired_steps = []
+        for idx, step in enumerate(steps):
+            s = dict(step)
+            if not (isinstance(s.get("title"), str) and s["title"].strip()):
+                s["title"] = _short_label(s.get("say", ""), max_words=3, max_chars=18) or f"Step {idx + 1}"
+            if not (isinstance(s.get("detail"), str) and s["detail"].strip()):
+                s["detail"] = _short_detail(s.get("say", ""), max_chars=48)
+            repaired_steps.append(s)
+        return {
+            "layout": "flow",
+            "title": beat.get("title") or "Key Steps",
+            **({"say": beat["say"]} if beat.get("say") else {}),
+            "steps": repaired_steps,
+        }
+    repaired_steps = []
+    for step in steps[:5]:
+        s = dict(step)
+        if not (isinstance(s.get("text"), str) and s["text"].strip()):
+            s["text"] = _short_detail(s.get("say", ""), max_chars=64)
+        repaired_steps.append(s)
+    return {
+        "layout": "recap",
+        "title": beat.get("title") or "Key Ideas",
+        **({"say": beat["say"]} if beat.get("say") else {}),
+        "steps": repaired_steps,
+    }
+
+
 def _sanitize_whiteboard_payload(raw_wb: Any) -> Optional[Dict[str, Any]]:
-    """Validate LLM-authored whiteboard.plan against ALMA's buildWhiteboard.js contract."""
+    """Validate and repair LLM-authored whiteboard.plan against ALMA's layouts.js contract."""
     if not isinstance(raw_wb, dict):
         return None
     plan = raw_wb.get("plan")
@@ -53,9 +106,10 @@ def _sanitize_whiteboard_payload(raw_wb: Any) -> Optional[Dict[str, Any]]:
         return None
 
     clean_beats: List[Dict[str, Any]] = []
-    for beat in beats:
-        if not isinstance(beat, dict):
+    for raw_beat in beats:
+        if not isinstance(raw_beat, dict):
             return None
+        beat = dict(raw_beat)
         layout = beat.get("layout")
         if layout not in SUPPORTED_WHITEBOARD_LAYOUTS:
             return None
@@ -95,6 +149,58 @@ def _sanitize_whiteboard_payload(raw_wb: Any) -> Optional[Dict[str, Any]]:
                     or any(not isinstance(op, dict) or op.get("type") not in allowed_ops for op in ops)
                 ):
                     return None
+        elif layout == "code":
+            code_lines = beat.get("code")
+            if not isinstance(code_lines, list) or not any(isinstance(ln, str) and ln.strip() for ln in code_lines):
+                return None
+        elif layout == "diagram":
+            has_nodes = (isinstance(beat.get("nodes"), list) and len(beat["nodes"]) > 0) or any(
+                isinstance(s.get("nodes"), list) and len(s["nodes"]) > 0 for s in steps
+            )
+            if not has_nodes:
+                beat = _convert_say_steps_to_visual_beat(beat)
+        elif layout == "flow":
+            repaired = []
+            for idx, step in enumerate(steps):
+                s = dict(step)
+                if not (isinstance(s.get("title"), str) and s["title"].strip()):
+                    s["title"] = _short_label(s["say"], max_words=3, max_chars=18) or f"Step {idx + 1}"
+                if not (isinstance(s.get("detail"), str) and s["detail"].strip()):
+                    s["detail"] = _short_detail(s["say"], max_chars=48)
+                repaired.append(s)
+            beat["steps"] = repaired
+        elif layout in ("statement", "recap"):
+            repaired = []
+            for step in steps:
+                s = dict(step)
+                if not (isinstance(s.get("text"), str) and s["text"].strip()):
+                    s["text"] = _short_detail(s["say"], max_chars=52 if layout == "statement" else 64)
+                repaired.append(s)
+            beat["steps"] = repaired
+        elif layout == "cards":
+            if any(
+                not (isinstance(s.get("title"), str) and s["title"].strip() and isinstance(s.get("example"), str) and s["example"].strip())
+                for s in steps
+            ):
+                beat = _convert_say_steps_to_visual_beat(beat)
+        elif layout in ("array", "chart"):
+            has_vals = (isinstance(beat.get("values"), list) and len(beat["values"]) > 0) or any(
+                isinstance(s.get("values"), list) and len(s["values"]) > 0 for s in steps
+            )
+            if not has_vals:
+                beat = _convert_say_steps_to_visual_beat(beat)
+        elif layout == "boxes":
+            if not any(isinstance(s.get("set"), list) and len(s["set"]) >= 2 for s in steps):
+                beat = _convert_say_steps_to_visual_beat(beat)
+        elif layout == "trace":
+            if not (isinstance(beat.get("columns"), list) and beat["columns"] and isinstance(beat.get("rows"), list) and beat["rows"]):
+                beat = _convert_say_steps_to_visual_beat(beat)
+        elif layout == "compare":
+            if not (isinstance(beat.get("left"), dict) and isinstance(beat.get("right"), dict)):
+                beat = _convert_say_steps_to_visual_beat(beat)
+        elif layout == "numberline":
+            if not (isinstance(beat.get("ticks"), list) and len(beat["ticks"]) >= 2):
+                beat = _convert_say_steps_to_visual_beat(beat)
 
         clean_beats.append(beat)
 

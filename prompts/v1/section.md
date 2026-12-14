@@ -51,8 +51,13 @@ PEDAGOGICAL & ADAPTIVE REQUIREMENTS
 
 5. ANIMATED WHITEBOARD PLAN ("whiteboard"):
    - Include a "whiteboard" object with a "plan" containing 2 to 3 visual beats for ALMA's SVG whiteboard compiler.
-   - Supported beat "layout" values: "statement", "flow", "code", "trace", "boxes", "compare", "numberline", "cards", "array", "diagram", "chart", "algorithm", "recap".
-   - Every beat MUST have "layout", "title", optional non-empty "say", and a non-empty "steps" array where every step has a non-empty spoken "say" sentence (and optional "ask": {"question": "...", "answer": "..."} before revealing outputs). Keep beats clean and concise.
+   - CRITICAL: NEVER emit steps with only "say" — every beat MUST include the visual fields required by its layout so shapes/boxes/code actually draw on the board:
+     * "flow" (architectures, metaphors, multi-step processes — 2 to 4 steps): each step MUST have "say", "title" (2-3 short words), and "detail" (short phrase).
+     * "statement" (big idea + chips): beat has "title", optional "sub" and "icon" ("lightbulb"|"chip"|"cycle"|"database"|"brain"|"target"|"search"); each step MUST have "say" and "text" (short chip label).
+     * "cards" (2 to 4 side-by-side concepts): each step MUST have "say", "title", "example", and optional "detail".
+     * "code" (line-by-line walkthrough): beat MUST have "code" (array of code lines); each step MUST have "say", "lines" (1-indexed array like [1]), and optional "note", "output", or "ask": {"question": "...", "answer": "..."}.
+     * "recap" (key takeaways): each step MUST have "say" and "text".
+     * "diagram" (flowchart): beat MUST include "nodes": [{"id": "a", "label": "Name"}] and "edges": [{"from": "a", "to": "b", "label": "verb"}]. If you do not supply explicit nodes and edges, use "flow" instead!
 
 Output valid, parseable JSON matching this schema. CRITICAL: Any double quotes inside text or code strings must be properly escaped (e.g. \"quoted text\"). Do NOT include unescaped quotes inside string values.
 {
