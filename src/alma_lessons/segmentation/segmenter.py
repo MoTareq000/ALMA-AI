@@ -1,7 +1,44 @@
 import re
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 from ..domain import LessonContent, LessonSegmentation, TopicSegmentation, Segment, Block
 from ..config import config
+
+
+def _extract_whiteboard_narration(whiteboard: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Return exact narration matching ALMA's buildWhiteboard.js compiler when authored."""
+    if not isinstance(whiteboard, dict):
+        return None
+    direct_narration = whiteboard.get("narration")
+    if isinstance(direct_narration, str) and direct_narration.strip():
+        return " ".join(direct_narration.split())
+
+    plan = whiteboard.get("plan")
+    if not isinstance(plan, dict):
+        return None
+    beats = plan.get("beats")
+    if not isinstance(beats, list) or not beats:
+        return None
+
+    # Algorithm beats expand dynamically via algorithmStages() in buildWhiteboard.js
+    if any(isinstance(b, dict) and b.get("layout") == "algorithm" for b in beats):
+        return None
+
+    sentences: List[str] = []
+    for beat in beats:
+        if not isinstance(beat, dict):
+            continue
+        beat_say = beat.get("say")
+        if isinstance(beat_say, str) and beat_say.strip():
+            sentences.append(beat_say.strip())
+        for step in beat.get("steps") or []:
+            if isinstance(step, dict):
+                step_say = step.get("say")
+                if isinstance(step_say, str) and step_say.strip():
+                    sentences.append(step_say.strip())
+
+    joined = " ".join(sentences).strip()
+    return joined if joined else None
+
 
 class BasicLessonSegmenter:
     """Basic segmentation engine splitting approved lessons into topics and 45-60s narration units."""
@@ -126,7 +163,32 @@ class BasicLessonSegmenter:
         # 2. Main Instruction Sections
         for sec in lesson.sections:
             sec_order = len(topics) + 1
-            sec_segs = self._segment_blocks(sec.title, sec.blocks, topic_order=sec_order, lesson_order_start=global_order)
+            wb_narration = _extract_whiteboard_narration(getattr(sec, "whiteboard", None))
+            if wb_narration:
+                first_code = next(
+                    (b for b in (sec.blocks or []) if b.type == "code" and b.code and b.code.strip()),
+                    None,
+                )
+                words = len(wb_narration.split())
+                est_secs = max(5.0, round((words / max(self.wpm, 1)) * 60.0, 1))
+                sec_segs = [
+                    Segment(
+                        topic_title=sec.title,
+                        order_in_topic=1,
+                        order_in_lesson=global_order,
+                        title=sec.title,
+                        narration_text=wb_narration,
+                        word_count=words,
+                        est_seconds=est_secs,
+                        attached_code=first_code.code if first_code else None,
+                        attached_code_language=first_code.language if first_code else None,
+                        is_verbatim_cacheable=True,
+                        prefix_slot_template="{greeting_intro}" if global_order == 1 else "{praise_or_transition}",
+                        suffix_slot_template=None,
+                    )
+                ]
+            else:
+                sec_segs = self._segment_blocks(sec.title, sec.blocks, topic_order=sec_order, lesson_order_start=global_order)
             if sec_segs:
                 topics.append(TopicSegmentation(
                     topic_title=sec.title,
