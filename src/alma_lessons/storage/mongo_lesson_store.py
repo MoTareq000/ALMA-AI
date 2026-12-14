@@ -81,13 +81,17 @@ def _session_to_doc(session: LessonSession) -> Dict[str, Any]:
         if v.segmentation and v.segmentation.topics:
             for top in v.segmentation.topics:
                 for seg in top.segments:
-                    segments_doc.append({
+                    seg_entry = {
                         "order_in_lesson": seg.order_in_lesson,
+                        "topic_title": seg.topic_title or top.topic_title,
                         "title": seg.title,
                         "narration_text": seg.narration_text,
                         "est_seconds": int(round(seg.est_seconds)),
-                        "attached_code": seg.attached_code
-                    })
+                        "attached_code": seg.attached_code,
+                    }
+                    if seg.audio_url:
+                        seg_entry["audio_url"] = seg.audio_url
+                    segments_doc.append(seg_entry)
 
         state_val = v.state.value if hasattr(v.state, "value") else str(v.state)
         if "approv" in state_val.lower():
@@ -241,7 +245,7 @@ def _doc_to_session(doc: Dict[str, Any]) -> LessonSession:
             seg_list = []
             for sg in v_dict["segments"]:
                 seg_list.append(Segment(
-                    topic_title=content.title,
+                    topic_title=sg.get("topic_title") or content.title,
                     order_in_topic=sg.get("order_in_lesson", len(seg_list) + 1),
                     order_in_lesson=sg.get("order_in_lesson", len(seg_list) + 1),
                     title=sg.get("title", f"Part {len(seg_list) + 1}"),
