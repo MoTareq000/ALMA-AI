@@ -49,6 +49,11 @@ PEDAGOGICAL & ADAPTIVE REQUIREMENTS
 4. SECTION SUMMARY ("section_summary"):
    - Include a concise 2-sentence summary of the key concepts covered in this section to guide continuity into the next section.
 
+5. ANIMATED WHITEBOARD PLAN ("whiteboard"):
+   - Include a "whiteboard" object with a "plan" containing 2 to 3 visual beats for ALMA's SVG whiteboard compiler.
+   - Supported beat "layout" values: "statement", "flow", "code", "trace", "boxes", "compare", "numberline", "cards", "array", "diagram", "chart", "algorithm", "recap".
+   - Every beat MUST have "layout", "title", optional non-empty "say", and a non-empty "steps" array where every step has a non-empty spoken "say" sentence (and optional "ask": {"question": "...", "answer": "..."} before revealing outputs). Keep beats clean and concise.
+
 Output valid, parseable JSON matching this schema. CRITICAL: Any double quotes inside text or code strings must be properly escaped (e.g. \"quoted text\"). Do NOT include unescaped quotes inside string values.
 {
   "order": {SECTION_ORDER},
@@ -123,5 +128,30 @@ Output valid, parseable JSON matching this schema. CRITICAL: Any double quotes i
       "callout_type": "tip",
       "text": "Advanced tip or edge-case behavior to keep in mind..."
     }
-  ]
+  ],
+  "whiteboard": {
+    "plan": {
+      "title": "{SECTION_TITLE}",
+      "beats": [
+        {
+          "layout": "statement",
+          "title": "Core Idea",
+          "say": "Let us break down how this concept works step by step.",
+          "steps": [
+            {"say": "First, notice the core rule driving this behavior.", "text": "Key concept summary"}
+          ]
+        },
+        {
+          "layout": "code",
+          "title": "Walkthrough",
+          "code": ["x = 1", "print(x)"],
+          "say": "Follow each line of code in order.",
+          "steps": [
+            {"say": "Line one assigns the starting value.", "lines": [1]},
+            {"say": "Predict what prints before we run line two.", "lines": [2], "ask": {"question": "What does print(x) output?", "answer": "1"}}
+          ]
+        }
+      ]
+    }
+  }
 }

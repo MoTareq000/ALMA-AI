@@ -274,6 +274,13 @@ class SlideAudioRequest(BaseModel):
     voice_name: Optional[str] = Field(default=None, description="Voice ID or name")
     speaking_rate: float = Field(default=1.0, ge=0.7, le=1.5)
     use_personalized: bool = Field(default=True, description="Include dynamic student prefix/suffix wrappers")
+    narration_text: Optional[str] = Field(default=None, description="Exact compiled whiteboard/segment narration script to synthesize")
+    narration_script_hash: Optional[str] = Field(default=None)
+    audio_timing_version: Optional[int] = Field(default=None)
+    whiteboard_captions: Optional[List[Dict[str, Any]]] = Field(
+        default=None,
+        description="Compiled whiteboard draw_caption cues with scene_id and text",
+    )
 
 
 class SlideAudioBundleResponse(BaseModel):
@@ -282,6 +289,7 @@ class SlideAudioBundleResponse(BaseModel):
     core_audio_url: str
     core_cached: bool
     core_provider: str
+    audio_timing: Optional[Dict[str, Any]] = None
     prefix_text: Optional[str] = None
     prefix_audio_url: Optional[str] = None
     prefix_cached: bool = True

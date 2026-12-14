@@ -67,3 +67,38 @@ def test_generation_pipeline_test_mode_skips_overhead():
     assert lesson.exercises == []
     # Only 1 outline + 1 section = 2 LLM calls total in test_mode
     assert len(fake_llm.call_history) == 2
+
+
+def test_sanitize_whiteboard_payload_preserves_valid_and_drops_invalid():
+    from alma_lessons.generation.pipeline import _sanitize_whiteboard_payload
+
+    valid_wb = {
+        "plan": {
+            "title": "For Loops",
+            "beats": [
+                {
+                    "layout": "code",
+                    "title": "Loop Trace",
+                    "say": "Let us trace the loop.",
+                    "code": ["for i in range(3):", "    print(i)"],
+                    "steps": [{"say": "Print each value of i.", "lines": [2]}],
+                },
+                {
+                    "layout": "algorithm",
+                    "algorithm": "loop",
+                    "title": "Animate Loop",
+                    "values": [0, 1, 2],
+                    "steps": [{"say": "Watch i move through each step."}],
+                },
+            ],
+        }
+    }
+    sanitized = _sanitize_whiteboard_payload(valid_wb)
+    assert sanitized is not None
+    assert len(sanitized["plan"]["beats"]) == 2
+
+    # Unknown layout or missing step say must drop cleanly so Express falls back safely
+    assert _sanitize_whiteboard_payload({"plan": {"beats": [{"layout": "unknown_x", "steps": [{"say": "Hi"}]}]}}) is None
+    assert _sanitize_whiteboard_payload({"plan": {"beats": [{"layout": "statement", "steps": [{"say": "   "}]}]}}) is None
+    assert _sanitize_whiteboard_payload({"plan": {"beats": [{"layout": "algorithm", "algorithm": "search", "values": [1, 2], "steps": [{"say": "No target"}]}]}}) is None
+

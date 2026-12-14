@@ -12,10 +12,11 @@ Implements true O(1) core audio caching:
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, List
+from typing import Any, Dict, List, Optional
 from .interface import BaseTTSClient
 from .audio_cache import AudioCacheManager, audio_cache
 from .personalizer import build_personalized_script
+from .timing import reproject_timing_for_captions
 from ..storage.student_repository import StudentProfile
 from ..domain.segment import Segment
 
@@ -30,6 +31,7 @@ class CachedAudioPart:
     provider_used: str
     voice_used: str
     chars: int
+    audio_timing: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -108,6 +110,7 @@ def get_cached_part_if_exists(
         provider_used=provider,
         voice_used=voice_name,
         chars=len(clean_text),
+        audio_timing=mgr.get_timing(c_key),
     )
 
 
@@ -117,6 +120,9 @@ def synthesize_cached_part(
     voice_name: Optional[str] = None,
     speaking_rate: float = 1.0,
     cache: Optional[AudioCacheManager] = None,
+    include_timestamps: bool = False,
+    whiteboard_captions: Optional[List[Dict[str, Any]]] = None,
+    persist_remote: bool = True,
 ) -> CachedAudioPart:
     """Fetch a single text chunk from cache, or synthesize and cache it under the actual provider."""
     clean_text = text.strip()
@@ -132,6 +138,12 @@ def synthesize_cached_part(
         cache=mgr,
     )
     if existing is not None:
+        if include_timestamps and existing.audio_timing is not None:
+            existing.audio_timing = reproject_timing_for_captions(
+                existing.audio_timing,
+                clean_text,
+                whiteboard_captions=whiteboard_captions,
+            )
         return existing
 
     if not clean_text:
@@ -147,11 +159,20 @@ def synthesize_cached_part(
             chars=0,
         )
 
-    audio_bytes, actual_provider, actual_voice = tts_client.synthesize_with_metadata(
-        text=clean_text,
-        voice_name=canonical_voice,
-        speaking_rate=speaking_rate,
-    )
+    timing: Optional[Dict[str, Any]] = None
+    if include_timestamps:
+        audio_bytes, actual_provider, actual_voice, timing = tts_client.synthesize_with_timestamps(
+            text=clean_text,
+            voice_name=canonical_voice,
+            speaking_rate=speaking_rate,
+            whiteboard_captions=whiteboard_captions,
+        )
+    else:
+        audio_bytes, actual_provider, actual_voice = tts_client.synthesize_with_metadata(
+            text=clean_text,
+            voice_name=canonical_voice,
+            speaking_rate=speaking_rate,
+        )
 
     # Compute key using the engine/voice that ACTUALLY produced the bytes (prevents cache poisoning)
     actual_key = mgr.compute_cache_key(
@@ -161,7 +182,28 @@ def synthesize_cached_part(
         provider=actual_provider or expected_provider,
     )
     already_cached_fallback = mgr.has_audio(actual_key)
-    path = mgr.get_audio_path(actual_key) if already_cached_fallback else mgr.save_audio(actual_key, audio_bytes)
+    path = (
+        mgr.get_audio_path(actual_key)
+        if already_cached_fallback
+        else mgr.save_audio(actual_key, audio_bytes, persist_remote=persist_remote)
+    )
+
+    if include_timestamps:
+        if timing is not None:
+            mgr.save_timing(actual_key, timing, persist_remote=persist_remote)
+            timing = reproject_timing_for_captions(
+                timing,
+                clean_text,
+                whiteboard_captions=whiteboard_captions,
+            )
+        elif already_cached_fallback:
+            cached_t = mgr.get_timing(actual_key)
+            if cached_t is not None:
+                timing = reproject_timing_for_captions(
+                    cached_t,
+                    clean_text,
+                    whiteboard_captions=whiteboard_captions,
+                )
 
     return CachedAudioPart(
         text=clean_text,
@@ -172,6 +214,7 @@ def synthesize_cached_part(
         provider_used=actual_provider,
         voice_used=actual_voice,
         chars=len(clean_text),
+        audio_timing=timing,
     )
 
 
@@ -256,6 +299,8 @@ def build_slide_audio_bundle(
     archetype: Optional[str] = None,
     use_personalized: bool = True,
     cache: Optional[AudioCacheManager] = None,
+    override_core_text: Optional[str] = None,
+    whiteboard_captions: Optional[List[Dict[str, Any]]] = None,
 ) -> SlideAudioBundle:
     """Synthesize missing parts separately and stitch [Prefix] + [Core (O(1))] + [Suffix]."""
     mgr = cache or audio_cache
@@ -267,6 +312,8 @@ def build_slide_audio_bundle(
         lesson_title=lesson_title,
         archetype=archetype,
     )
+    if override_core_text and override_core_text.strip():
+        core_text = override_core_text.strip()
 
     core_part = synthesize_cached_part(
         tts_client=tts_client,
@@ -274,6 +321,9 @@ def build_slide_audio_bundle(
         voice_name=voice_name,
         speaking_rate=speaking_rate,
         cache=mgr,
+        include_timestamps=True,
+        whiteboard_captions=whiteboard_captions,
+        persist_remote=True,
     )
     core_bytes = core_part.audio_path.read_bytes() if core_part.audio_path else b""
 
@@ -291,6 +341,7 @@ def build_slide_audio_bundle(
         voice_name=voice_name,
         speaking_rate=speaking_rate,
         cache=mgr,
+        persist_remote=False,
     )
     suffix_part = synthesize_cached_part(
         tts_client=tts_client,
@@ -298,6 +349,7 @@ def build_slide_audio_bundle(
         voice_name=voice_name,
         speaking_rate=speaking_rate,
         cache=mgr,
+        persist_remote=False,
     )
 
     prefix_bytes = prefix_part.audio_path.read_bytes() if prefix_part.audio_path else b""

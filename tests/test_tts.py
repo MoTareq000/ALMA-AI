@@ -458,4 +458,246 @@ def test_unsegmented_lesson_auto_segments_on_runtime_and_audio():
     assert synth_data["total_segments"] >= 3
 
 
+def test_char_alignment_builds_valid_english_and_arabic_timing():
+    from alma_lessons.tts.timing import build_timing_from_char_alignment
+
+    # 1. English with whiteboard_captions
+    text_en = "First store four. Now print it."
+    chars = list(text_en)
+    starts = [round(i * 0.1, 3) for i in range(len(chars))]
+    ends = [round(i * 0.1 + 0.08, 3) for i in range(len(chars))]
+    captions = [
+        {"scene_id": "s2", "text": "First store four."},
+        {"scene_id": "s4", "text": "Now print it."},
+    ]
+
+    timing_en = build_timing_from_char_alignment(
+        text=text_en,
+        characters=chars,
+        character_start_times_seconds=starts,
+        character_end_times_seconds=ends,
+        whiteboard_captions=captions,
+    )
+    assert timing_en is not None
+    assert timing_en["version"] == 1
+    assert timing_en["duration_seconds"] > 0
+    assert len(timing_en["cues"]) == 2
+    assert timing_en["cues"][0]["scene_id"] == "s2"
+    assert timing_en["cues"][1]["scene_id"] == "s4"
+    assert [w["text"] for w in timing_en["cues"][0]["words"]] == ["First", "store", "four."]
+    assert [w["text"] for w in timing_en["cues"][1]["words"]] == ["Now", "print", "it."]
+
+    # 2. Egyptian Arabic + English CS code-switching
+    text_ar = "هنا بنستخدم for loop عشان نكرر الكود. النتيجة 10."
+    ar_chars = list(text_ar)
+    ar_starts = [round(i * 0.08, 3) for i in range(len(ar_chars))]
+    ar_ends = [round(i * 0.08 + 0.06, 3) for i in range(len(ar_chars))]
+    timing_ar = build_timing_from_char_alignment(
+        text=text_ar,
+        characters=ar_chars,
+        character_start_times_seconds=ar_starts,
+        character_end_times_seconds=ar_ends,
+    )
+    assert timing_ar is not None
+    assert len(timing_ar["cues"]) == 2
+    assert "for" in [w["text"] for w in timing_ar["cues"][0]["words"]]
+
+
+def test_word_boundary_timing_converts_edge_ticks():
+    from alma_lessons.tts.timing import build_timing_from_word_boundaries
+
+    text = "Hello world. Next step."
+    boundaries = [
+        {"offset": 500_000, "duration": 3_000_000, "text": "Hello"},
+        {"offset": 4_000_000, "duration": 3_500_000, "text": "world"},
+        {"offset": 9_000_000, "duration": 2_500_000, "text": "Next"},
+        {"offset": 12_000_000, "duration": 3_000_000, "text": "step"},
+    ]
+    timing = build_timing_from_word_boundaries(text=text, word_boundaries=boundaries)
+    assert timing is not None
+    assert len(timing["cues"]) == 2
+    assert timing["cues"][0]["start_seconds"] == 0.05
+    assert timing["cues"][1]["end_seconds"] >= 1.5
+    assert [w["text"] for w in timing["cues"][0]["words"]] == ["Hello", "world."]
+
+
+def test_elevenlabs_synthesize_with_timestamps_mocked(monkeypatch):
+    import base64
+    from alma_lessons.tts.elevenlabs_tts import ElevenLabsTTSClient
+
+    sample_text = "Store four. Print x."
+    chars = list(sample_text)
+    starts = [round(i * 0.1, 3) for i in range(len(chars))]
+    ends = [round(i * 0.1 + 0.08, 3) for i in range(len(chars))]
+    fake_mp3 = b"\xff\xfb\x90\x00" + (b"\x01" * 40)
+
+    class _FakeResp:
+        status_code = 200
+        content = b"ok"
+        text = "ok"
+
+        def json(self):
+            return {
+                "audio_base64": base64.b64encode(fake_mp3).decode("ascii"),
+                "alignment": {
+                    "characters": chars,
+                    "character_start_times_seconds": starts,
+                    "character_end_times_seconds": ends,
+                },
+            }
+
+    captured_urls = []
+
+    def _fake_post(url, json=None, headers=None, timeout=None):
+        captured_urls.append(url)
+        return _FakeResp()
+
+    monkeypatch.setattr("alma_lessons.tts.elevenlabs_tts.requests.post", _fake_post)
+
+    tts = ElevenLabsTTSClient(api_key="test-key", backup_api_key="", allow_fallback=False)
+    audio_bytes, prov, voice_id, timing = tts.synthesize_with_timestamps(
+        text=sample_text,
+        whiteboard_captions=[
+            {"scene_id": "s1", "text": "Store four."},
+            {"scene_id": "s2", "text": "Print x."},
+        ],
+    )
+    assert audio_bytes == fake_mp3
+    assert prov == "elevenlabs"
+    assert captured_urls and captured_urls[0].endswith("/with-timestamps")
+    assert timing is not None
+    assert timing["cues"][0]["scene_id"] == "s1"
+    assert timing["cues"][1]["scene_id"] == "s2"
+
+
+def test_audio_cache_timing_sidecar(tmp_path: Path):
+    cache = AudioCacheManager(cache_dir=tmp_path)
+    key = cache.compute_cache_key("Store four.", voice_name="Alice", speaking_rate=1.0, provider="elevenlabs")
+    assert cache.get_timing(key) is None
+
+    timing = {
+        "version": 1,
+        "duration_seconds": 1.2,
+        "cues": [{"text": "Store four.", "start_seconds": 0.0, "end_seconds": 1.2}],
+    }
+    cache.save_timing(key, timing)
+    assert cache.get_timing_path(key) is not None
+    assert cache.get_timing(key) == timing
+
+
+def test_runtime_slide_audio_honors_narration_text_and_caches_timings(monkeypatch, tmp_path: Path):
+    import base64
+    from alma_lessons.storage.student_repository import StudentProfile
+    from alma_lessons.tts.elevenlabs_tts import ElevenLabsTTSClient
+
+    fake_student = StudentProfile(
+        student_id="stu_sync_test",
+        first_name="Omar",
+        last_name="Hassan",
+        email="stu_sync_test@test.edu",
+        student_code="OMAR-SYNC-01",
+        grade_level="Grade 8",
+    )
+    monkeypatch.setattr("alma_lessons.api.routers.runtime.student_repository.get_student", lambda sid: fake_student)
+
+    tmp_cache = AudioCacheManager(cache_dir=tmp_path)
+    monkeypatch.setattr("alma_lessons.tts.stitching.audio_cache", tmp_cache)
+
+    spec = LessonSpec(
+        subject="CS",
+        topic="Runtime Sync Test",
+        programming_language="Python",
+        grade_level="Grade 8",
+        learning_objectives=["Sync board"],
+    )
+    content = LessonContent(
+        title="Runtime Sync Lesson",
+        programming_language="Python",
+        grade_level="Grade 8",
+        target_duration_minutes=10,
+        introduction=[Block(type="paragraph", text="Welcome.")],
+        objectives=["Sync board"],
+        sections=[Section(order=1, title="Variables", purpose="Explain", blocks=[Block(type="paragraph", text="Original text.")])],
+        conclusion=[Block(type="paragraph", text="Done.")],
+    )
+    seg = Segment(
+        topic_title="Variables",
+        order_in_topic=1,
+        order_in_lesson=1,
+        title="Variables - Part 1",
+        narration_text="Old segment narration text.",
+        word_count=4,
+        est_seconds=3.0,
+    )
+    segmentation = LessonSegmentation(
+        lesson_title="Runtime Sync Lesson",
+        total_segments=1,
+        est_total_duration_minutes=0.5,
+        topics=[TopicSegmentation(topic_title="Variables", order=1, purpose="Explain", segments=[seg])],
+    )
+    session = memory_store.create_lesson(spec=spec, content=content, segmentation=segmentation)
+
+    compiled_script = "First store four. Print the value."
+    chars = list(compiled_script)
+    starts = [round(i * 0.08, 3) for i in range(len(chars))]
+    ends = [round(i * 0.08 + 0.06, 3) for i in range(len(chars))]
+    fake_mp3 = b"\xff\xfb\x90\x00" + (b"\x02" * 40)
+
+    class _FakeResp:
+        status_code = 200
+        content = b"ok"
+        text = "ok"
+
+        def json(self):
+            return {
+                "audio_base64": base64.b64encode(fake_mp3).decode("ascii"),
+                "alignment": {
+                    "characters": chars,
+                    "character_start_times_seconds": starts,
+                    "character_end_times_seconds": ends,
+                },
+            }
+
+    monkeypatch.setattr("alma_lessons.tts.elevenlabs_tts.requests.post", lambda *a, **kw: _FakeResp())
+    monkeypatch.setattr(
+        "alma_lessons.api.routers.runtime.get_tts_client",
+        lambda provider=None: ElevenLabsTTSClient(api_key="test-key", backup_api_key="", allow_fallback=False),
+    )
+
+    resp = client.post(
+        f"/api/v1/runtime/lessons/{session.lesson_id}/segments/1/audio",
+        json={
+            "student_id": "stu_sync_test",
+            "provider": "elevenlabs",
+            "use_personalized": False,
+            "narration_text": compiled_script,
+            "whiteboard_captions": [
+                {"scene_id": "s2", "text": "First store four.", "time_offset": 0.4},
+                {"scene_id": "s5", "text": "Print the value.", "time_offset": 3.1},
+            ],
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["core_text"] == compiled_script
+    assert body["audio_timing"] is not None
+    assert body["audio_timing"]["version"] == 1
+    assert body["audio_timing"]["cues"][0]["scene_id"] == "s2"
+    assert body["audio_timing"]["cues"][1]["scene_id"] == "s5"
+
+    # Also verify missing segment_order succeeds when Express sends narration_text
+    resp_extra = client.post(
+        f"/api/v1/runtime/lessons/{session.lesson_id}/segments/99/audio",
+        json={
+            "student_id": "stu_sync_test",
+            "provider": "elevenlabs",
+            "use_personalized": False,
+            "narration_text": compiled_script,
+        },
+    )
+    assert resp_extra.status_code == 200
+    assert resp_extra.json()["core_text"] == compiled_script
+
+
+
 

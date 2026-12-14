@@ -8,6 +8,12 @@ from .edge_tts_client import EdgeTTSClient
 from .kokoro_tts import KokoroTTSClient
 from .elevenlabs_tts import ElevenLabsTTSClient
 from .personalizer import build_personalized_script
+from .timing import (
+    build_timing_from_char_alignment,
+    build_timing_from_word_boundaries,
+    reproject_timing_for_captions,
+    normalize_and_validate_timing,
+)
 from .stitching import (
     CachedAudioPart,
     SlideAudioBundle,

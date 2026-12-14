@@ -16,6 +16,91 @@ from ..llm.interface import BaseLLMClient
 from ..config import config
 from .prompts import prompt_manager
 
+SUPPORTED_WHITEBOARD_LAYOUTS = {
+    "statement",
+    "flow",
+    "code",
+    "trace",
+    "boxes",
+    "compare",
+    "numberline",
+    "cards",
+    "recap",
+    "array",
+    "diagram",
+    "chart",
+    "physics",
+    "algorithm",
+}
+ALGORITHM_VALUE_LIMITS = {
+    "loop": 8,
+    "search": 10,
+    "sort": 7,
+    "stack": 6,
+    "queue": 6,
+}
+
+
+def _sanitize_whiteboard_payload(raw_wb: Any) -> Optional[Dict[str, Any]]:
+    """Validate LLM-authored whiteboard.plan against ALMA's buildWhiteboard.js contract."""
+    if not isinstance(raw_wb, dict):
+        return None
+    plan = raw_wb.get("plan")
+    if not isinstance(plan, dict):
+        return None
+    beats = plan.get("beats")
+    if not isinstance(beats, list) or not beats:
+        return None
+
+    clean_beats: List[Dict[str, Any]] = []
+    for beat in beats:
+        if not isinstance(beat, dict):
+            return None
+        layout = beat.get("layout")
+        if layout not in SUPPORTED_WHITEBOARD_LAYOUTS:
+            return None
+        say = beat.get("say")
+        if say is not None and (not isinstance(say, str) or not say.strip()):
+            return None
+        steps = beat.get("steps")
+        if not isinstance(steps, list) or not steps:
+            return None
+        for step in steps:
+            if not isinstance(step, dict) or not isinstance(step.get("say"), str) or not step["say"].strip():
+                return None
+
+        if layout == "algorithm":
+            algo = beat.get("algorithm")
+            if algo not in ALGORITHM_VALUE_LIMITS:
+                return None
+            values = beat.get("values")
+            if not isinstance(values, list) or len(values) > ALGORITHM_VALUE_LIMITS[algo]:
+                return None
+            if algo in ("loop", "search", "sort") and not values:
+                return None
+            if algo in ("search", "sort") and any(
+                not isinstance(v, (int, float)) or isinstance(v, bool) for v in values
+            ):
+                return None
+            if algo == "search":
+                target = beat.get("target")
+                if not isinstance(target, (int, float)) or isinstance(target, bool):
+                    return None
+            if algo in ("stack", "queue"):
+                ops = beat.get("operations")
+                allowed_ops = {"push", "pop"} if algo == "stack" else {"enqueue", "dequeue"}
+                if (
+                    not isinstance(ops, list)
+                    or len(ops) > 12
+                    or any(not isinstance(op, dict) or op.get("type") not in allowed_ops for op in ops)
+                ):
+                    return None
+
+        clean_beats.append(beat)
+
+    return {"plan": {"title": plan.get("title") or "Lesson Board", "beats": clean_beats}}
+
+
 class LessonGenerationPipeline:
     """Orchestrates two-pass lesson generation with running summary bridges."""
 
@@ -260,12 +345,15 @@ class LessonGenerationPipeline:
                 if isinstance(b, dict) and "text" in b:
                     extension_blocks.append(Block(type="paragraph", text=b["text"]))
 
+        whiteboard_payload = _sanitize_whiteboard_payload(data.get("whiteboard"))
+
         return Section(
             order=outline_sec.order,
             title=outline_sec.title,
             purpose=outline_sec.purpose,
             covers_objectives=outline_sec.covers_objectives,
             blocks=parsed_blocks,
+            whiteboard=whiteboard_payload,
             diagnostic_check=diag_check,
             remediation_blocks=remediation_blocks,
             extension_blocks=extension_blocks,

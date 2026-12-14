@@ -13,7 +13,7 @@ from ..security import verify_api_key, rate_limiter
 from ..deps import get_llm_client
 
 from ...storage import memory_store, student_repository, session_repository
-from ...domain import LessonContent
+from ...domain import LessonContent, Segment
 from ...config import config
 from ...tts import get_tts_client, build_slide_audio_bundle
 from ...classification import ArchetypeClassifier
@@ -325,7 +325,24 @@ def get_slide_audio_bundle(lesson_id: str, segment_order: int, req: SlideAudioRe
     all_slides = [s for t in curr.segmentation.topics for s in t.segments]
     slide_idx = next((i for i, s in enumerate(all_slides) if s.order_in_lesson == segment_order), None)
     if slide_idx is None:
-        raise HTTPException(status_code=404, detail=f"Segment #{segment_order} not found")
+        if not (req.narration_text and req.narration_text.strip()):
+            raise HTTPException(status_code=404, detail=f"Segment #{segment_order} not found")
+        clean_override = req.narration_text.strip()
+        target_segment = Segment(
+            topic_title=curr.content.title,
+            order_in_topic=1,
+            order_in_lesson=segment_order,
+            title=f"{curr.content.title} - Part {segment_order}",
+            narration_text=clean_override,
+            word_count=len(clean_override.split()),
+            est_seconds=max(5.0, round(len(clean_override.split()) / 2.5, 1)),
+        )
+        effective_slide_idx = max(0, segment_order - 1)
+        effective_total_slides = max(len(all_slides), segment_order, 1)
+    else:
+        target_segment = all_slides[slide_idx]
+        effective_slide_idx = slide_idx
+        effective_total_slides = len(all_slides)
 
     student = student_repository.get_student(req.student_id)
     if not student:
@@ -338,14 +355,16 @@ def get_slide_audio_bundle(lesson_id: str, segment_order: int, req: SlideAudioRe
     bundle = build_slide_audio_bundle(
         tts_client=tts_client,
         student=student,
-        segment=all_slides[slide_idx],
-        slide_idx=slide_idx,
-        total_slides=len(all_slides),
+        segment=target_segment,
+        slide_idx=effective_slide_idx,
+        total_slides=effective_total_slides,
         voice_name=voice_name,
         speaking_rate=req.speaking_rate,
         lesson_title=curr.content.title,
         archetype=archetype,
         use_personalized=req.use_personalized,
+        override_core_text=req.narration_text,
+        whiteboard_captions=req.whiteboard_captions,
     )
 
     return SlideAudioBundleResponse(
@@ -354,6 +373,7 @@ def get_slide_audio_bundle(lesson_id: str, segment_order: int, req: SlideAudioRe
         core_audio_url=bundle.core.audio_url,
         core_cached=bundle.core.cached,
         core_provider=bundle.core.provider_used,
+        audio_timing=bundle.core.audio_timing,
         prefix_text=bundle.prefix.text if bundle.prefix else None,
         prefix_audio_url=bundle.prefix.audio_url if bundle.prefix else None,
         prefix_cached=bundle.prefix.cached if bundle.prefix else True,
